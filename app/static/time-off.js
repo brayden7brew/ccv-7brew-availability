@@ -1,4 +1,11 @@
 (() => {
+  document.querySelectorAll('[data-delete-blackout]').forEach(form => {
+    form.addEventListener('submit', event => {
+      if (!window.confirm('Delete this blackout? Existing time-off requests and approvals will be kept.')) {
+        event.preventDefault();
+      }
+    });
+  });
   const blackout = document.querySelector('[data-blackout-form]');
   if (blackout) {
     function updateBlackout() {

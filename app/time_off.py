@@ -303,6 +303,48 @@ async def save_blackout(request:Request,db=Depends(get_db)):
     db.commit();return RedirectResponse('/time-off',303)
 
 
+@router.post('/time-off/blackouts/{blackout_id:int}')
+async def edit_blackout(request:Request,blackout_id:int,db=Depends(get_db)):
+    user=actor_for(request,db,management=True)
+    form=await request.form(max_fields=8);csrf(request,form.get('csrf'))
+    feature(db,True);db.refresh(user)
+    row=db.scalar(select(Blackout).where(Blackout.id==blackout_id).with_for_update())
+    if not blackout_enabled(db,user) or not row or row.location not in blackout_stands(db,user):
+        raise HTTPException(403,'Choose a blackout for a stand you manage.')
+    before={'location':row.location,'day':row.day.isoformat(),'period':row.period,
+            'maximum':row.maximum,'explanation':row.explanation}
+    action=str(form.get('action',''))
+    if action=='delete':
+        db.delete(row)
+        after=None
+    elif action=='edit':
+        try:
+            day=date.fromisoformat(str(form.get('day','')))
+            maximum=int(str(form.get('maximum','')))
+            period=str(form.get('period',''))
+            explanation=str(form.get('explanation','')).strip()
+            if day<local_today() or period not in PERIODS or not 0<=maximum<=1000:
+                raise ValueError()
+            if not explanation or len(explanation)>500: raise ValueError()
+        except ValueError:
+            raise HTTPException(422,'Choose a date, period, limit, and explanation (up to 500 characters).') from None
+        conflict=db.scalar(select(Blackout.id).where(Blackout.location==row.location,
+            Blackout.day==day,Blackout.period==period,Blackout.id!=row.id))
+        if conflict:
+            raise HTTPException(409,'A blackout already exists for this stand, date, and period. Edit that blackout instead.')
+        row.day=day;row.period=period;row.maximum=maximum
+        row.explanation=explanation;row.evening_end=closing_hour(day)
+        after={'location':row.location,'day':day.isoformat(),'period':period,
+               'maximum':maximum,'explanation':explanation}
+    else:
+        raise HTTPException(422,'Choose save changes or delete.')
+    db.add(AdminAudit(actor_id=user.id,target_id=user.id,details={
+        'event':'time_off_blackout','blackout_id':blackout_id,'action':action,
+        'before':before,'after':after}))
+    db.commit()
+    return RedirectResponse('/time-off',303)
+
+
 @router.post('/admin/time-off')
 async def access(request:Request,db=Depends(get_db)):
     from .admin import require_admin

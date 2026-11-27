@@ -436,3 +436,60 @@ def test_all_stand_manager_can_bulk_manage_blackouts(client,db,pilot):
     db.add(Location(name='New stand'));db.commit()
     assert 'name="all_stands"' not in client.get('/time-off').text
     assert client.post('/time-off/blackouts',data=payload).status_code==403
+
+
+def test_manager_edits_and_deletes_existing_blackout(client,db,pilot):
+    from app.models import AdminAudit
+    row=blackout(db,2)
+    ident=row.id
+    db.get(User,2).time_off_access=False;db.commit()
+    token=sign_in(client,'manager@test.local')
+    html=client.get('/time-off').text
+    assert f'action="/time-off/blackouts/{ident}"' in html
+    assert 'Edit blackout' in html and 'Delete blackout' in html
+    day=local_today()+timedelta(days=25)
+    payload={'csrf':token,'action':'edit','day':str(day),'period':'evening',
+             'maximum':'4','explanation':'Busy evening'}
+    assert client.post(f'/time-off/blackouts/{ident}',data=payload).status_code==200
+    db.refresh(row)
+    assert (row.day,row.period,row.maximum,row.explanation)==(day,'evening',4,'Busy evening')
+    assert row.evening_end==(23 if day.weekday() in (4,5) else 22)
+    assert db.scalar(select(AdminAudit).where(AdminAudit.target_id==2)).details['before']['maximum']==2
+    assert client.post(f'/time-off/blackouts/{ident}',data={'csrf':token,'action':'delete'}).status_code==200
+    db.expire_all();assert db.get(Blackout,ident) is None
+
+
+@pytest.mark.parametrize('action',['edit','delete'])
+def test_blackout_mutations_reject_other_stands_and_employees(client,db,pilot,action):
+    row=blackout(db);row.location='South';db.commit()
+    token=sign_in(client,'manager@test.local')
+    payload={'csrf':token,'action':action,'day':str(row.day),'period':'all_day',
+             'maximum':'0','explanation':'Changed'}
+    assert client.post(f'/time-off/blackouts/{row.id}',data=payload).status_code==403
+    row.location='North';db.commit()
+    token=sign_in(client)
+    assert client.post(f'/time-off/blackouts/{row.id}',data={**payload,'csrf':token}).status_code==403
+    db.refresh(row);assert row.maximum==1
+
+
+def test_blackout_edit_rejects_duplicate_invalid_and_disabled(client,db,pilot):
+    row=blackout(db);other=blackout(db,3,'evening')
+    token=sign_in(client,'manager@test.local')
+    payload={'csrf':token,'action':'edit','day':str(row.day),'period':'evening',
+             'maximum':'2','explanation':'Holiday'}
+    url=f'/time-off/blackouts/{row.id}'
+    assert client.post(url,data=payload).status_code==409
+    assert client.post(url,data={**payload,'period':'invalid'}).status_code==422
+    assert client.post(url,data={**payload,'maximum':'-1'}).status_code==422
+    assert client.post(url,data={**payload,'csrf':'wrong'}).status_code==403
+    db.get(TimeOffSettings,1).enabled=False;db.commit()
+    assert client.post(url,data={'csrf':token,'action':'delete'}).status_code==403
+    db.refresh(row);assert row.maximum==1 and row.period=='morning'
+
+
+def test_admin_edits_blackout_outside_approval_scope(client,db,pilot):
+    row=blackout(db);row.location='South';db.get(User,2).role='admin';db.commit()
+    token=sign_in(client,'manager@test.local')
+    assert client.post(f'/time-off/blackouts/{row.id}',data={'csrf':token,'action':'edit',
+        'day':str(row.day),'period':'all_day','maximum':'5','explanation':'Updated'}).status_code==200
+    db.refresh(row);assert row.maximum==5
