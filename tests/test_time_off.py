@@ -110,7 +110,7 @@ def test_blackout_blocks_submission_and_counts_normal_availability(client,db,pil
 def test_blackout_permission_and_zero_capacity(client,db,pilot):
     csrf=sign_in(client,'manager@test.local')
     payload={'csrf':csrf,'location':'South','day':(local_today()+timedelta(days=20)).isoformat(),
-             'period':'evening','maximum':'0','explanation':'High volume','evening_end':'22'}
+             'period':'all_day','maximum':'0','explanation':'High volume','evening_end':'22'}
     assert client.post('/time-off/blackouts',data=payload).status_code==403
     payload['location']='North'
     assert client.post('/time-off/blackouts',data=payload).status_code==200
@@ -448,11 +448,11 @@ def test_manager_edits_and_deletes_existing_blackout(client,db,pilot):
     assert f'action="/time-off/blackouts/{ident}"' in html
     assert 'Edit blackout' in html and 'Delete blackout' in html
     day=local_today()+timedelta(days=25)
-    payload={'csrf':token,'action':'edit','day':str(day),'period':'evening',
+    payload={'csrf':token,'action':'edit','day':str(day),
              'maximum':'4','explanation':'Busy evening'}
     assert client.post(f'/time-off/blackouts/{ident}',data=payload).status_code==200
     db.refresh(row)
-    assert (row.day,row.period,row.maximum,row.explanation)==(day,'evening',4,'Busy evening')
+    assert (row.day,row.period,row.maximum,row.explanation)==(day,'all_day',4,'Busy evening')
     assert row.evening_end==(23 if day.weekday() in (4,5) else 22)
     assert db.scalar(select(AdminAudit).where(AdminAudit.target_id==2)).details['before']['maximum']==2
     assert client.post(f'/time-off/blackouts/{ident}',data={'csrf':token,'action':'delete'}).status_code==200
@@ -473,9 +473,9 @@ def test_blackout_mutations_reject_other_stands_and_employees(client,db,pilot,ac
 
 
 def test_blackout_edit_rejects_duplicate_invalid_and_disabled(client,db,pilot):
-    row=blackout(db);other=blackout(db,3,'evening')
+    row=blackout(db);other=blackout(db,3,'all_day')
     token=sign_in(client,'manager@test.local')
-    payload={'csrf':token,'action':'edit','day':str(row.day),'period':'evening',
+    payload={'csrf':token,'action':'edit','day':str(row.day),'period':'all_day',
              'maximum':'2','explanation':'Holiday'}
     url=f'/time-off/blackouts/{row.id}'
     assert client.post(url,data=payload).status_code==409
@@ -493,3 +493,18 @@ def test_admin_edits_blackout_outside_approval_scope(client,db,pilot):
     assert client.post(f'/time-off/blackouts/{row.id}',data={'csrf':token,'action':'edit',
         'day':str(row.day),'period':'all_day','maximum':'5','explanation':'Updated'}).status_code==200
     db.refresh(row);assert row.maximum==5
+
+
+@pytest.mark.parametrize('period',['morning','afternoon','evening'])
+def test_blackout_forms_and_routes_only_allow_whole_days(client,db,pilot,period):
+    row=blackout(db,2,'all_day')
+    token=sign_in(client,'manager@test.local')
+    html=client.get('/time-off').text
+    assert 'name="period"' not in html and 'name="limit_period"' not in html
+    assert 'Limit to a specific period' not in html
+    assert 'data-partial-times' in html  # Employee partial-day time off stays supported.
+    payload={'csrf':token,'location':'North','day':str(row.day),'period':period,
+             'maximum':'3','explanation':'Busy day'}
+    assert client.post('/time-off/blackouts',data=payload).status_code==422
+    assert client.post(f'/time-off/blackouts/{row.id}',data={**payload,'action':'edit'}).status_code==422
+    db.refresh(row);assert row.period=='all_day' and row.maximum==2

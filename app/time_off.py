@@ -288,9 +288,9 @@ async def save_blackout(request:Request,db=Depends(get_db)):
     try:
         day=date.fromisoformat(str(form.get('day','')));maximum=int(str(form.get('maximum','')))
         closing=closing_hour(day);explanation=str(form.get('explanation','')).strip()
-        if day<local_today() or period not in PERIODS or not 0<=maximum<=1000 or closing not in (22,23): raise ValueError()
+        if day<local_today() or period != 'all_day' or not 0<=maximum<=1000 or closing not in (22,23): raise ValueError()
         if not explanation or len(explanation)>500: raise ValueError()
-    except ValueError: raise HTTPException(422,'Choose a date, period, limit, and explanation (up to 500 characters).') from None
+    except ValueError: raise HTTPException(422,'Blackouts must cover the whole day. Choose a date, limit, and explanation (up to 500 characters).') from None
     for location in selected:
         row=db.scalar(select(Blackout).where(Blackout.location==location,Blackout.day==day,Blackout.period==period))
         if form.get('remove')=='yes':
@@ -321,17 +321,17 @@ async def edit_blackout(request:Request,blackout_id:int,db=Depends(get_db)):
         try:
             day=date.fromisoformat(str(form.get('day','')))
             maximum=int(str(form.get('maximum','')))
-            period=str(form.get('period',''))
+            period=str(form.get('period','all_day'))
             explanation=str(form.get('explanation','')).strip()
-            if day<local_today() or period not in PERIODS or not 0<=maximum<=1000:
+            if day<local_today() or period != 'all_day' or not 0<=maximum<=1000:
                 raise ValueError()
             if not explanation or len(explanation)>500: raise ValueError()
         except ValueError:
-            raise HTTPException(422,'Choose a date, period, limit, and explanation (up to 500 characters).') from None
+            raise HTTPException(422,'Blackouts must cover the whole day. Choose a date, limit, and explanation (up to 500 characters).') from None
         conflict=db.scalar(select(Blackout.id).where(Blackout.location==row.location,
             Blackout.day==day,Blackout.period==period,Blackout.id!=row.id))
         if conflict:
-            raise HTTPException(409,'A blackout already exists for this stand, date, and period. Edit that blackout instead.')
+            raise HTTPException(409,'A blackout already exists for this stand and date. Edit that blackout instead.')
         row.day=day;row.period=period;row.maximum=maximum
         row.explanation=explanation;row.evening_end=closing_hour(day)
         after={'location':row.location,'day':day.isoformat(),'period':period,
