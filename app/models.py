@@ -182,3 +182,28 @@ class LoginEvent(Base):
     method: Mapped[str] = mapped_column(String(20))
     outcome: Mapped[str] = mapped_column(String(40))
     created: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, index=True)
+
+
+class ShiftWatchState(Base):
+    __tablename__ = 'shift_watch_state'
+    account_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    snapshot: Mapped[dict] = mapped_column(JSON, default=dict)
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    slot: Mapped[str] = mapped_column(String(40), default='')
+    next_attempt: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str] = mapped_column(String(160), default='')
+
+
+class ShiftWatchAlert(Base):
+    __tablename__ = 'shift_watch_alerts'
+    __table_args__ = (UniqueConstraint('account_id','event_key','recipient'),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(Integer)
+    event_key: Mapped[str] = mapped_column(String(64))
+    recipient: Mapped[str] = mapped_column(String(254))
+    subject: Mapped[str] = mapped_column(String(200))
+    body: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(30), default='queued', index=True)
+    created: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str] = mapped_column(String(160), default='')

@@ -83,6 +83,8 @@ def main():
     args=parser.parse_args()
     if not settings().email_enabled:
         print('Email sending is disabled; approvals and employee updates remain active.', flush=True)
+    from .shift_watch import start_thread
+    if not args.once: start_thread()
     while True:
         from .approval_worker import process_approval
         from .webhooks import process_webhooks
