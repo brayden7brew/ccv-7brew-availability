@@ -389,7 +389,8 @@ def test_manager_blackouts_without_personal_time_off_access(client,db,pilot):
     csrf=sign_in(client,'manager@test.local')
     assert 'href="/time-off"' in client.get('/').text
     html=client.get('/time-off').text
-    assert 'Manage blackout dates' in html and 'data-time-off-form' not in html
+    assert 'Create blackout date' in html and 'data-time-off-form' not in html
+    assert html.index('Create blackout date') < html.index('<summary>Blackout dates</summary>')
     payload={'csrf':csrf,'location':'North','day':str(local_today()+timedelta(days=20)),
              'maximum':'2','explanation':'Holiday'}
     assert client.post('/time-off/blackouts',data=payload).status_code==200
