@@ -1,6 +1,7 @@
 """Official 2026-09-29 contract: docs/wiw-contract.json. Never log headers/bodies."""
 import httpx
 import re
+from time import monotonic
 from datetime import timedelta, timezone, time
 from zoneinfo import ZoneInfo
 from dateutil.parser import parse
@@ -15,9 +16,10 @@ class WIWError(Exception):
         self.wiw_code = wiw_code
 
 class WIW:
-    def __init__(self, transport=None):
+    def __init__(self, transport=None, *, deadline=None):
         self.cfg = settings()
         self.transport = transport
+        self.deadline = deadline
 
     def call(self, method, path, *, payload=None, params=None):
         try:
@@ -26,7 +28,10 @@ class WIW:
                 token = service_token()
             except Exception:
                 raise WIWError('The saved When I Work connection needs administrator attention.', reason='authentication') from None
-            with httpx.Client(base_url='https://api.wheniwork.com', timeout=20,
+            remaining = 20 if self.deadline is None else min(20, self.deadline - monotonic())
+            if remaining <= 0:
+                raise WIWError('Checking blackout availability took too long. Your request has not been saved. Please try again shortly.', reason='timeout')
+            with httpx.Client(base_url='https://api.wheniwork.com', timeout=remaining,
                               transport=self.transport, follow_redirects=False) as client:
                 response = client.request(method, path, params=params, json=payload,
                     headers={'Authorization': f'Bearer {token}',

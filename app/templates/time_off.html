@@ -3,11 +3,14 @@
 {% if processing %}<p class="banner" data-requests-processing>Approved time off is syncing to When I Work. This page refreshes automatically.</p>{% endif %}
 {% if personal_access %}<form class="card" method="post" action="/time-off" data-time-off-form><h2>Request time off</h2><p class="muted">Earliest day: {{ earliest|date_label }}</p><input type="hidden" name="csrf" value="{{ csrf }}"><div class="split"><label><span data-first-day-label>Day</span><input name="first" type="date" min="{{ earliest }}" required></label><label data-time-off-last hidden>Last day<input name="last" type="date" min="{{ earliest }}" disabled></label></div><label class="check"><input type="checkbox" name="multiple_days"> Multiple days</label><label class="check"><input type="checkbox" name="full_day" checked> Full day(s)</label><p class="muted">For a partial day, uncheck Full day(s), use one date, and enter the hours below.</p><div class="split" data-partial-times><label>From<input type="time" name="from" step="900"></label><label>To<input type="time" name="to" step="900"></label></div><label>Reason (required)<textarea name="reason" required maxlength="2000" rows="3"></textarea></label><p class="muted">Your reason is visible to your approving manager. Approved requests are sent to When I Work as unpaid time off.</p><button>Submit request</button></form>{% endif %}
 {% if user.role in ('manager','admin') %}
-<section class="card"><h2>Blackout dates</h2>
+<details class="card blackout-list"><summary>Blackout dates</summary>
 <p class="muted">The limit includes regular unavailability and approved time off.</p>
-{% for row in blackouts %}
+{% for location in manage_locations %}
+{% set stand_blackouts = blackouts|selectattr('location', 'equalto', location)|list %}
+<details class="blackout-stand"><summary>{{ location }} <span class="muted">({{ stand_blackouts|length }})</span></summary>
+{% for row in stand_blackouts %}
 <article class="time-off-blackout">
-<strong>{{ row.day|date_label }} · {{ row.location }} · {{ blackout_label(row) }}</strong>
+<strong>{{ row.day|date_label }} · {{ blackout_label(row) }}</strong>
 <p>{{ row.explanation }}</p>
 <dl class="blackout-metrics">
 <div><dt>Requests</dt><dd>{{ blackout_counts[row.id].requests }}</dd></div>
@@ -29,8 +32,10 @@
 <button class="quiet">Delete blackout</button>
 </form>
 </article>
-{% else %}<p class="muted">No upcoming blackout dates.</p>{% endfor %}
-</section>
+{% else %}<p class="muted">No upcoming blackout dates for this stand.</p>{% endfor %}
+</details>
+{% else %}<p class="muted">No stands assigned.</p>{% endfor %}
+</details>
 {% endif %}
 {% if manage_locations %}<details class="card"><summary>Manage blackout dates</summary><form method="post" action="/time-off/blackouts" data-blackout-form><input type="hidden" name="csrf" value="{{ csrf }}">{% if can_manage_all_blackouts %}<fieldset><legend>Stands</legend><label class="check"><input type="checkbox" name="all_stands"> All stands</label><p class="muted">Or select specific stands:</p><div data-blackout-stands>{% for location in manage_locations %}<label class="check"><input type="checkbox" name="locations" value="{{ location }}"> {{ location }}</label>{% endfor %}</div></fieldset>{% endif %}<div class="split">{% if not can_manage_all_blackouts %}{% if manage_locations|length==1 %}<label>Stand<input value="{{ manage_locations[0] }}" readonly><input type="hidden" name="location" value="{{ manage_locations[0] }}"></label>{% else %}<label>Stand<select name="location">{% for location in manage_locations %}<option>{{ location }}</option>{% endfor %}</select></label>{% endif %}{% endif %}<label>Date<input type="date" name="day" required></label></div><p class="muted">Applies to the whole day, from 5 AM to close. Friday and Saturday close at 11 PM; Sunday–Thursday close at 10 PM.</p><label>Maximum people unavailable<input name="maximum" type="number" min="0" max="1000" value="0" required></label><label>Explanation shown to employees<input name="explanation" maxlength="500" required placeholder="Holiday or expected high volume"></label><p class="muted">Saving the same stand and date updates its limit. For multiple stands, the limit applies separately at each stand. Zero blocks all time-off requests during working hours that day. Existing approvals are kept if you lower a limit.</p><button>Save blackout</button></form></details>{% endif %}
 {% if personal_access %}<h2>Time-off requests</h2><div class="cards">{% for row in rows %}<a class="card request" href="/time-off/{{ row.id }}"><span class="badge">{{ status_labels.get(row.status,row.status|replace('_',' ')) }}</span><h3>{{ names[row.employee_id] }}</h3><p>{{ row.proposed|time_off_label }}</p><small>{{ row.location }} · {{ 'Full day(s)' if row.proposed.full_day else 'Partial day' }}</small></a>{% else %}<p>No time-off requests yet.</p>{% endfor %}</div>

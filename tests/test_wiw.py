@@ -329,3 +329,15 @@ def test_weekly_all_day_wire_end_is_inclusive_without_changing_plan(monkeypatch,
         'action': action, 'event_id': 77, 'payload': payload, 'rfc_dates': True})
     assert payload['end_time'] == end
     assert calls == (['POST'] if action == 'create' else ['PUT', 'GET'])
+
+
+def test_expired_capacity_deadline_does_not_call_network(monkeypatch):
+    from time import monotonic
+    from app.wiw import WIW, WIWError
+    import pytest
+    monkeypatch.setattr('app.wiw_tokens.service_token', lambda: 'test-token')
+    def unexpected(*args, **kwargs):
+        raise AssertionError('Expired check must not make another network request')
+    monkeypatch.setattr('httpx.Client', unexpected)
+    with pytest.raises(WIWError, match='took too long'):
+        WIW(deadline=monotonic()-1).call('GET','/2/users')

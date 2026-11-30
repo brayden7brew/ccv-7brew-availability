@@ -48,6 +48,16 @@
   form.addEventListener('input', update);
   form.addEventListener('change', update);
   update();
+  form.addEventListener('submit', () => {
+    const button = form.querySelector('button[type="submit"], button:not([type])');
+    if (button) { button.disabled = true; button.textContent = 'Checking your request…'; }
+    form.setAttribute('aria-busy', 'true');
+  });
+  window.addEventListener('pageshow', () => {
+    const button = form.querySelector('button[type="submit"], button:not([type])');
+    if (button) { button.disabled = false; button.textContent = 'Submit request'; }
+    form.removeAttribute('aria-busy');
+  });
   if (document.querySelector('[data-requests-processing]')) {
     function refresh() {
       if (dirty) return; // Never discard a draft request or blackout edit.

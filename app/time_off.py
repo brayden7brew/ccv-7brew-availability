@@ -1,6 +1,9 @@
 """Stand-scoped time off with durable approval reservations and blackout checks."""
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
+from time import monotonic
+from concurrent.futures import ThreadPoolExecutor
+from starlette.concurrency import run_in_threadpool
 from dateutil.parser import parse
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
@@ -118,8 +121,11 @@ def blocked_people(db,api,blackout,external,cache):
     for person in people:
         key=(person.id,blackout.day)
         if key not in cache:
-            events=api.read(person.wiw_user_id,a.replace(hour=0).isoformat(),
-                            (a.replace(hour=0)+timedelta(days=1)).isoformat())['availabilityevents']
+            event_key=('events',person.id)
+            if event_key not in cache:
+                first,last=cache.get('range',(a.replace(hour=0),a.replace(hour=0)+timedelta(days=1)))
+                cache[event_key]=api.read(person.wiw_user_id,first.isoformat(),last.isoformat())['availabilityevents']
+            events=cache[event_key]
             cache[key]=preview(events,blackout.day)[0]['windows']
         # Preview windows are percentages of the 18-hour working period.
         available=0
@@ -149,7 +155,17 @@ def capacity(db,api,user,proposed,exclude=None):
         Blackout.day>=start.date(),Blackout.day<=end.date()).order_by(Blackout.day,Blackout.period)))
     blackouts=[row for row in blackouts if overlaps(start,end,*blackout_interval(row))]
     external=read_requests(api,start.date(),end.date()) if blackouts else []
-    cache={};result=[]
+    cache={'range':(start.replace(hour=0,minute=0,second=0,microsecond=0),
+                      end.replace(hour=0,minute=0,second=0,microsecond=0)+timedelta(days=1))};result=[]
+    if blackouts:
+        # Only network reads run concurrently; the transaction/session stays on one thread.
+        people=list(db.scalars(select(User).where(User.active.is_(True),User.location==user.location)))
+        first,last=cache['range']
+        def read_person(person):
+            return person.id,api.read(person.wiw_user_id,first.isoformat(),last.isoformat())['availabilityevents']
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for person_id,events in pool.map(read_person,people):
+                cache[('events',person_id)]=events
     for row in blackouts:
         people,a,b=blocked_people(db,api,row,external,cache)
         if not overlaps(start,end,a,b): continue
@@ -165,6 +181,12 @@ def capacity(db,api,user,proposed,exclude=None):
         result.append({'day':row.day,'period':blackout_label(row),'count':len(people),
                        'maximum':row.maximum,'explanation':row.explanation,'full':full})
     return result
+
+
+def interactive_api():
+    api=WIW()
+    api.deadline=monotonic()+25
+    return api
 
 
 def check_capacity(db,api,user,proposed,exclude=None):
@@ -217,7 +239,12 @@ def index(request:Request,db=Depends(get_db)):
 
 @router.post('/time-off')
 async def submit(request:Request,db=Depends(get_db)):
-    user=actor_for(request,db);form=await request.form(max_fields=12);csrf(request,form.get('csrf'))
+    form=await request.form(max_fields=12)
+    return await run_in_threadpool(submit_checked,request,db,form)
+
+
+def submit_checked(request,db,form):
+    user=actor_for(request,db);csrf(request,form.get('csrf'))
     proposed,reason=parse_form(form)
     feature(db,True) # Serialize submissions/approvals/blackout edits across stands.
     db.refresh(user)
@@ -227,7 +254,7 @@ async def submit(request:Request,db=Depends(get_db)):
     for other in db.scalars(select(Change).where(Change.employee_id==user.id,Change.action=='time_off',
                             Change.status.in_(('pending',)+RESERVED))):
         if overlaps(a,b,*interval(other.proposed)): raise HTTPException(409,'You already have a request covering these hours.')
-    check_capacity(db,WIW(),user,proposed)
+    check_capacity(db,interactive_api(),user,proposed)
     change=Change(employee_id=user.id,location=user.location,secondary_location=user.secondary_location,
         wiw_user_id=user.wiw_user_id,action='time_off',proposed=proposed,before={},
         read_start=proposed['start'],read_end=proposed['end'],employee_note=reason)
@@ -250,7 +277,12 @@ def detail(request:Request,change_id:int,db=Depends(get_db)):
 
 @router.post('/time-off/{change_id:int}/decision')
 async def decision(request:Request,change_id:int,db=Depends(get_db)):
-    user=actor_for(request,db);form=await request.form(max_fields=5);csrf(request,form.get('csrf'))
+    form=await request.form(max_fields=5)
+    return await run_in_threadpool(decision_checked,request,change_id,db,form)
+
+
+def decision_checked(request,change_id,db,form):
+    user=actor_for(request,db);csrf(request,form.get('csrf'))
     feature(db,True);db.refresh(user)
     change=db.scalar(select(Change).where(Change.id==change_id).with_for_update())
     if not enabled(db,user) or not change or change.action!='time_off' or not can_review(db,user,change):
@@ -266,7 +298,7 @@ async def decision(request:Request,change_id:int,db=Depends(get_db)):
         change.status='rejected';audit(db,change,user,'rejected',{'note':note})
     else:
         if interval(change.proposed)[0].date()<=local_today(): raise HTTPException(409,'The requested date has passed.')
-        check_capacity(db,WIW(),person,change.proposed)
+        check_capacity(db,interactive_api(),person,change.proposed)
         change.status='queued';change.dry_run=settings().dry_run
         audit(db,change,user,'approval_queued',{'note':note})
     db.commit();return RedirectResponse('/time-off',303)
@@ -274,7 +306,12 @@ async def decision(request:Request,change_id:int,db=Depends(get_db)):
 
 @router.post('/time-off/blackouts')
 async def save_blackout(request:Request,db=Depends(get_db)):
-    user=actor_for(request,db,management=True);form=await request.form(max_fields=100);csrf(request,form.get('csrf'))
+    form=await request.form(max_fields=100)
+    return await run_in_threadpool(save_blackout_checked,request,db,form)
+
+
+def save_blackout_checked(request,db,form):
+    user=actor_for(request,db,management=True);csrf(request,form.get('csrf'))
     feature(db,True);db.refresh(user)
     period=str(form.get('period','all_day'))
     allowed=blackout_stands(db,user)
@@ -305,8 +342,12 @@ async def save_blackout(request:Request,db=Depends(get_db)):
 
 @router.post('/time-off/blackouts/{blackout_id:int}')
 async def edit_blackout(request:Request,blackout_id:int,db=Depends(get_db)):
-    user=actor_for(request,db,management=True)
-    form=await request.form(max_fields=8);csrf(request,form.get('csrf'))
+    form=await request.form(max_fields=8)
+    return await run_in_threadpool(edit_blackout_checked,request,blackout_id,db,form)
+
+
+def edit_blackout_checked(request,blackout_id,db,form):
+    user=actor_for(request,db,management=True);csrf(request,form.get('csrf'))
     feature(db,True);db.refresh(user)
     row=db.scalar(select(Blackout).where(Blackout.id==blackout_id).with_for_update())
     if not blackout_enabled(db,user) or not row or row.location not in blackout_stands(db,user):
@@ -347,8 +388,13 @@ async def edit_blackout(request:Request,blackout_id:int,db=Depends(get_db)):
 
 @router.post('/admin/time-off')
 async def access(request:Request,db=Depends(get_db)):
+    form=await request.form(max_fields=5)
+    return await run_in_threadpool(access_checked,request,db,form)
+
+
+def access_checked(request,db,form):
     from .admin import require_admin
-    user=require_admin(request,db);form=await request.form(max_fields=5);csrf(request,form.get('csrf'))
+    user=require_admin(request,db);csrf(request,form.get('csrf'))
     state=feature(db,True)
     db.refresh(user)
     if not user.active or user.role!='admin': raise HTTPException(403,'Administrator access is required.')

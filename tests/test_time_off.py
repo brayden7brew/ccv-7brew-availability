@@ -508,3 +508,55 @@ def test_blackout_forms_and_routes_only_allow_whole_days(client,db,pilot,period)
     assert client.post('/time-off/blackouts',data=payload).status_code==422
     assert client.post(f'/time-off/blackouts/{row.id}',data={**payload,'action':'edit'}).status_code==422
     db.refresh(row);assert row.period=='all_day' and row.maximum==2
+
+
+def test_capacity_reads_each_employee_once_across_dates(db,pilot):
+    row=blackout(db,10,period='all_day')
+    db.add(Blackout(location='North',day=row.day+timedelta(days=1),period='all_day',maximum=10,
+                   explanation='Holiday',evening_end=23));db.commit()
+    class Counting(API):
+        def __init__(self): super().__init__();self.reads=[]
+        def read(self,uid,start,end):
+            self.reads.append((uid,start,end))
+            return super().read(uid,start,end)
+    api=Counting();zone=ZoneInfo(settings().business_timezone)
+    a=datetime.combine(row.day,time(),zone)
+    result=capacity(db,api,db.get(User,1),{'start':a.isoformat(),'end':(a+timedelta(days=2)).isoformat()})
+    assert len(result)==2
+    assert sorted(x[0] for x in api.reads)==[1,2]
+
+
+@pytest.mark.parametrize('route,helper', [('submit','submit_checked'),('decision','decision_checked'),('save_blackout','save_blackout_checked'),('edit_blackout','edit_blackout_checked'),('access','access_checked')])
+def test_slow_time_off_check_does_not_block_event_loop(monkeypatch,route,helper):
+    import asyncio
+    import threading
+    import app.time_off as module
+    entered=threading.Event();release=threading.Event()
+    def slow(*args):
+        entered.set()
+        assert release.wait(2), 'Event loop was blocked by capacity check'
+        return 'done'
+    monkeypatch.setattr(module,helper,slow)
+    class Request:
+        async def form(self,**kwargs): return {}
+    async def exercise():
+        args=(Request(),1,None) if route in ('decision','edit_blackout') else (Request(),None)
+        task=asyncio.create_task(getattr(module,route)(*args))
+        for _ in range(100):
+            if entered.is_set(): break
+            await asyncio.sleep(.005)
+        assert entered.is_set()
+        release.set()
+        assert await task=='done'
+    asyncio.run(exercise())
+
+
+def test_capacity_timeout_saves_no_request(client,db,pilot,monkeypatch):
+    def unavailable(*args,**kwargs):
+        raise WIWError('Checking blackout availability took too long.',reason='timeout')
+    monkeypatch.setattr('app.time_off.check_capacity',unavailable)
+    token=sign_in(client)
+    response=client.post('/time-off',data=data(token))
+    assert response.status_code==503
+    assert 'took too long' in response.text
+    assert db.scalar(select(Change).where(Change.action=='time_off')) is None
