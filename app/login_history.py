@@ -5,6 +5,10 @@ from .models import LoginEvent, PortalSetup, now
 from .security import digest
 
 LABELS = {
+    'password_created': 'Portal password created',
+    'code_requested': 'Portal password setup requested',
+    'code_invalid': 'Setup code invalid',
+    'code_delivery_failed': 'Setup email could not be delivered',
     'success': 'Signed in successfully',
     'credentials': 'Email or password not accepted',
     'disabled': 'Portal account disabled',
@@ -18,7 +22,7 @@ LABELS = {
 }
 
 def record(db, email, method, outcome, user=None):
-    assert method in ('portal', 'wiw') and outcome in LABELS
+    assert method in ('portal', 'wiw', 'email_code') and outcome in LABELS
     db.execute(delete(LoginEvent).where(LoginEvent.created < now()-timedelta(days=30)).execution_options(synchronize_session=False))
     db.add(LoginEvent(email=email[:254], method=method, outcome=outcome,
                       user_id=user.id if user else None))

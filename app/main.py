@@ -48,6 +48,8 @@ from .admin import router as admin_router
 app.include_router(admin_router)
 from .portal_setup import router as portal_setup_router
 app.include_router(portal_setup_router)
+from .email_login import router as email_login_router
+app.include_router(email_login_router)
 from .webhooks import router as webhook_router
 app.include_router(webhook_router)
 from .hub import router as hub_router

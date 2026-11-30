@@ -1,0 +1,11 @@
+{% extends 'base.html' %}{% block content %}<section class="card login">
+<h1>Set up your portal password</h1>
+<p>We’ll email you a one-time code to create a separate portal password. You must use the <strong>same email shown in your When I Work profile</strong>. A different Google, Apple, personal, or notification email will not work.</p>
+{% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+{% if code_step %}
+<p role="status">If this email matches an active When I Work employee with portal access, a code has been sent. Check your inbox and spam folder. It expires in 10 minutes. Only your newest code works, in the browser where you requested it.</p>
+<form method="post" action="/login/email/verify"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Setup code<input name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{8}" minlength="8" maxlength="8" required></label><label>New portal password<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="1024" required></label><label>Confirm portal password<input name="confirm" type="password" autocomplete="new-password" minlength="8" maxlength="1024" required></label><button>Create portal password</button></form>
+<p><a href="/login/email/setup?new=1">Request a new code or use a different email</a></p>
+{% else %}
+<form method="post" action="/login/email"><input type="hidden" name="csrf" value="{{ csrf }}"><label>When I Work email<input name="email" type="email" autocomplete="email" required maxlength="254"></label><button>Email me setup instructions</button></form>
+{% endif %}<p><a href="/login/email">Back to sign in</a></p></section>{% endblock %}
