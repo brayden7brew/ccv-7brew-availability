@@ -44,7 +44,8 @@ def matched_wiw_user(email):
                 or row['id'] in ids or row.get('account_id') != cfg.wiw_account_id):
             raise WIWError('Employee list could not be verified.')
         ids.add(row['id'])
-        if normalized(row.get('email')) == email:
+        if (normalized(row.get('email')) == email
+                and row.get('activated') is True and row.get('is_deleted') is False):
             matches.append(row)
     if len(matches) != 1:
         return None

@@ -174,6 +174,8 @@ def qualify(user_id,users,jason):
 def resolve_user(label,users):
     if not label: return 0
     matches=[u['id'] for u in users.values() if u['name'].casefold()==str(label).casefold()]
+    # WIW represents an unassigned shift with this label in assignment history.
+    if not matches and str(label).casefold()=='open shift': return 0
     if len(matches)!=1: raise WatchError('history_assignee_needs_review')
     return matches[0]
 

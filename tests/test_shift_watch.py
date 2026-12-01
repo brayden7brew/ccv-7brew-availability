@@ -246,3 +246,24 @@ def test_crash_claim_not_resent(db,cfg):
         session.commit()
     sent=[]
     assert watch.deliver(factory,sent.append)==0 and sent==[]
+
+
+def test_supervisor_shift_released_to_open_still_alerts():
+    current=shift(0,updated_at=(T-timedelta(hours=1)).isoformat())
+    history=[event('released',user='Open Shift')]
+    _,alerts=watch.collect(FakeSource({'7':current},history),previous(),T)
+    assert len(alerts)==1
+    assert 'released:' in alerts[0][2]
+    assert 'Assigned now: Open shift' in alerts[0][2]
+
+
+def test_new_open_shift_is_quiet():
+    history=[event('created',hours=-4,user='Open Shift'),event('published',hours=-3)]
+    _,alerts=watch.collect(FakeSource({'7':shift(0)},history),
+        {'shifts':{},'checked_at':(T-timedelta(hours=6)).isoformat()},T)
+    assert alerts==[]
+
+
+def test_unknown_assignee_still_blocks_scan():
+    with pytest.raises(watch.WatchError, match='history_assignee_needs_review'):
+        watch.resolve_user('Unknown Person',USERS)

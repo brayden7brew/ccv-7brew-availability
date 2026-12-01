@@ -123,3 +123,12 @@ def test_delivery_failure_does_not_leave_usable_code(client, db, mail_setup, mon
     monkeypatch.setattr('app.mailer.send_email', fail)
     issue(client, [])
     assert db.scalar(select(EmailLoginCode)) is None
+
+
+def test_archived_duplicate_does_not_block_active_account(client, db, mail_setup):
+    rows, sent = mail_setup
+    rows.append(dict(rows[0], id=10, activated=False, is_deleted=True))
+    token, code = issue(client, sent)
+    assert len(sent) == 1
+    assert db.scalar(select(EmailLoginCode)).user_id == 1
+    assert 'Your portal password is ready' in redeem(client, token, code).text
