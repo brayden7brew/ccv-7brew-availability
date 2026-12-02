@@ -16,7 +16,7 @@ from .weekly import local_today
 from .workflow import audit
 from .wiw import WIW, WIWError
 from .time_off_wiw import read_requests, unpaid_type, verify
-from .time_off_policy import is_brenda, requires_brenda
+from .time_off_policy import is_brenda, requires_brenda, is_leadership_reviewer
 
 router=APIRouter()
 PERIODS={'all_day':(5,23,'Whole day · 5 AM–close'),'morning':(5,12,'Morning · 5 AM–noon'),'afternoon':(12,17,'Afternoon · noon–5 PM'),
@@ -66,9 +66,14 @@ def can_manage_all_blackouts(db,user):
 def can_review(db,user,change,locations=None):
     person=db.get(User,change.employee_id)
     if requires_brenda(person):
-        return is_brenda(user) and user.id!=change.employee_id
+        return is_leadership_reviewer(user) and user.id!=change.employee_id
     return (user.active and user.role in ('manager','admin') and change.location in (stands(db,user) if locations is None else locations)
             and (user.id!=change.employee_id or user.role=='admin'))
+
+
+def can_view(db,user,change,locations=None):
+    return bool(user.active and (user.id==change.employee_id or user.role=='admin'
+                or can_review(db,user,change,locations)))
 
 
 def interval(proposed):
@@ -227,11 +232,11 @@ def index(request:Request,db=Depends(get_db)):
     user=actor_for(request,db,management=True);locations=stands(db,user)
     manage_locations=blackout_stands(db,user)
     rows=db.scalars(select(Change).where(Change.action=='time_off',
-        or_(Change.employee_id==user.id,Change.location.in_(locations),is_brenda(user)),
+        or_(Change.employee_id==user.id,Change.location.in_(locations),is_brenda(user),user.active and user.role=='admin'),
         ~select(Audit.id).where(Audit.change_id==Change.id,Audit.event=='employee_archived').exists()
         ).order_by(Change.created.desc(),Change.id.desc())).all()
     people={p.id:p for p in db.scalars(select(User).where(User.id.in_({c.employee_id for c in rows})))}
-    rows=[c for c in rows if c.employee_id==user.id or can_review(db,user,c,locations)]
+    rows=[c for c in rows if can_view(db,user,c,locations)]
     names={p.id:p.name for p in people.values()}
     manager_rows=[c for c in rows if requires_brenda(people[c.employee_id])]
     employee_rows=[c for c in rows if not requires_brenda(people[c.employee_id])]
@@ -277,7 +282,7 @@ def detail(request:Request,change_id:int,db=Depends(get_db)):
     user=actor_for(request,db);change=db.get(Change,change_id)
     if (not change or change.action!='time_off' or
         db.scalar(select(Audit.id).where(Audit.change_id==change_id,Audit.event=='employee_archived')) or
-        (user.id!=change.employee_id and not can_review(db,user,change))):
+        not can_view(db,user,change)):
         raise HTTPException(404,'Request not found.')
     history=db.scalars(select(Audit).where(Audit.change_id==change.id).order_by(Audit.id)).all() if user.role=='admin' else []
     return page(request,'time_off_detail.html',user=user,change=change,employee=db.get(User,change.employee_id),
