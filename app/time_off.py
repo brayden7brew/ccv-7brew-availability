@@ -247,7 +247,7 @@ def blackout_request_counts(db,blackouts):
     """Portal request totals are distinct from people consuming blackout capacity."""
     locations={row.location for row in blackouts}
     changes=db.scalars(select(Change).join(User,User.id==Change.employee_id).where(
-        Change.action=='time_off',Change.location.in_(locations),User.active.is_(True),
+        Change.action=='time_off',Change.status!='withdrawn',Change.location.in_(locations),User.active.is_(True),
         User.location==Change.location,
         ~select(Audit.id).where(Audit.change_id==Change.id,Audit.event=='employee_archived').exists()
     )).all() if locations else []
@@ -267,7 +267,7 @@ def index(request:Request,db=Depends(get_db)):
     from .main import page
     user=actor_for(request,db,management=True);locations=stands(db,user)
     manage_locations=blackout_stands(db,user)
-    rows=db.scalars(select(Change).where(Change.action=='time_off',
+    rows=db.scalars(select(Change).where(Change.action=='time_off',Change.status!='withdrawn',
         or_(Change.employee_id==user.id,Change.location.in_(locations),is_brenda(user),user.active and user.role=='admin'),
         ~select(Audit.id).where(Audit.change_id==Change.id,Audit.event=='employee_archived').exists()
         ).order_by(Change.created.desc(),Change.id.desc())).all()
@@ -284,7 +284,7 @@ def index(request:Request,db=Depends(get_db)):
     return page(request,'time_off.html',user=user,rows=rows,names=names,blackouts=blackouts,
         brenda_view=is_brenda(user),manager_rows=manager_rows,employee_rows=employee_rows,
         can_manage_all_blackouts=can_manage_all_blackouts(db,user),personal_access=personal_access,locations=locations,manage_locations=manage_locations,periods=PERIODS,blackout_label=blackout_label,blackout_counts=blackout_counts,earliest=local_today()+timedelta(days=14),
-        processing=any(c.status in ('queued','preparing','applying') for c in rows))
+        processing=any(c.status in ('queued','preparing','applying','withdrawal_queued') for c in rows))
 
 
 @router.post('/time-off')
@@ -302,7 +302,7 @@ def submit_checked(request,db,form):
     user=db.scalar(select(User).where(User.id==user.id).with_for_update())
     a,b=interval(proposed)
     for other in db.scalars(select(Change).where(Change.employee_id==user.id,Change.action=='time_off',
-                            Change.status.in_(('pending',)+RESERVED))):
+                            Change.status.in_(('pending','withdrawal_queued')+RESERVED))):
         if overlaps(a,b,*interval(other.proposed)): raise HTTPException(409,'You already have a request covering these hours.')
     check_capacity(db,interactive_api(),user,proposed)
     change=Change(employee_id=user.id,location=user.location,secondary_location=user.secondary_location,
@@ -326,6 +326,13 @@ def detail(request:Request,change_id:int,db=Depends(get_db)):
                 blackout_override=can_override_blackout(db,user,change) and
                     (change.status=='pending' or can_retry_blackout(db,change)))
 
+
+@router.post('/time-off/{change_id:int}/withdraw')
+async def withdraw_time_off(request:Request,change_id:int,db=Depends(get_db)):
+    user=actor_for(request,db)
+    form=await request.form(max_fields=2)
+    from .request_withdrawal import withdraw
+    return await run_in_threadpool(withdraw,request,db,user,change_id,form,time_off=True)
 
 @router.post('/time-off/{change_id:int}/decision')
 async def decision(request:Request,change_id:int,db=Depends(get_db)):
@@ -479,12 +486,19 @@ def process_time_off(factory=SessionLocal,api_factory=WIW):
     with factory() as db:
         state=db.scalar(select(TimeOffSettings).where(TimeOffSettings.id==1).with_for_update(skip_locked=True))
         if not state or not state.enabled: return 0
-        change=db.scalar(select(Change).where(Change.action=='time_off',Change.status=='queued')
+        change=db.scalar(select(Change).where(Change.action=='time_off',Change.status.in_(('queued','withdrawal_queued')))
                          .order_by(Change.id).with_for_update(skip_locked=True).limit(1))
         if not change: return 0
         actor=db.get(User,change.manager_id);person=db.get(User,change.employee_id)
         try:
-            if not actor or not enabled(db,actor) or not can_review(db,actor,change):
+            from .time_off_import import imported
+            withdrawing=change.status=='withdrawal_queued'
+            if withdrawing:
+                permitted=bool(actor and actor.id==change.employee_id and imported(change)
+                               and change.before.get('wiw_decision')==1)
+            else:
+                permitted=bool(actor and can_review(db,actor,change))
+            if not actor or not enabled(db,actor) or not permitted:
                 raise HTTPException(403,'Manager access changed before processing.')
             if (not person.active or person.location!=change.location or person.wiw_user_id!=change.wiw_user_id
                 or change.dry_run!=settings().dry_run): raise HTTPException(409,'Employee mapping or mode changed.')

@@ -206,7 +206,7 @@ def dashboard(request: Request, page_number: int = 1, db=Depends(get_db)):
     user = current_user(request, db)
     if page_number < 1 or page_number > 100000: raise HTTPException(422, 'Invalid page.')
     locations = list(db.scalars(select(Scope.location).where(Scope.manager_id == user.id))) if user.role in ('manager','admin') else []
-    visible = select(Change).where(Change.action != 'time_off', ~select(Audit.id).where(
+    visible = select(Change).where(Change.action != 'time_off', Change.status!='withdrawn', ~select(Audit.id).where(
         Audit.change_id == Change.id, Audit.event == 'employee_archived').exists(), or_(Change.employee_id == user.id,
         Change.location.in_(locations)))
     changes = db.scalars(visible.order_by(Change.created.desc(), Change.id.desc()).offset((page_number-1)*50).limit(50)).all()
@@ -372,10 +372,17 @@ def detail(request: Request, change_id: int, db=Depends(get_db)):
             history = [entry for entry in history if entry.event != 'approval_queued']
         history = [dict(event=entry.event, created=entry.created)
                    for entry in history
-                   if entry.event in ('submitted', 'submitted_direct', 'approved', 'rejected', 'approval_queued')]
+                   if entry.event in ('submitted', 'submitted_direct', 'approved', 'rejected', 'approval_queued', 'withdrawn')]
     actor_ids = {entry.actor_id for entry in history if entry.actor_id} if user.role == 'admin' else set()
     actor_names = dict(db.execute(select(User.id, User.name).where(User.id.in_(actor_ids))).all())
     return page(request, 'detail.html', user=user, change=change, employee=employee, history=history, actor_names=actor_names, days=DAYS, usage=request_usage(db, employee.id))
+
+@app.post('/requests/{change_id}/withdraw')
+async def withdraw_request(request: Request, change_id: int, db=Depends(get_db)):
+    user=current_user(request,db)
+    form=await request.form(max_fields=2)
+    from .request_withdrawal import withdraw
+    return await run_in_threadpool(withdraw,request,db,user,change_id,form)
 
 @app.post('/requests/{change_id}/decision')
 async def decision(request: Request, change_id: int, db=Depends(get_db)):

@@ -26,7 +26,7 @@ class API:
         self.calls.append((method,path,kwargs))
         assert path=='/2/requests/901'
         if method=='PUT':
-            assert kwargs['payload'] in ({'status':2},{'status':4})
+            assert kwargs['payload'] in ({'status':1},{'status':2},{'status':4})
             if self.fail=='write': raise WIWError('Timeout')
             self.record.update(status=kwargs['payload']['status'],user_status=kwargs['payload']['status'])
             if self.fail=='changed': self.record['type_id']=999

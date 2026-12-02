@@ -581,6 +581,9 @@ def test_approval_capacity_timeout_defers_to_worker(client,db,pilot,monkeypatch,
     # Repeated clicks cannot enqueue or write the same approval again.
     client.post(f'/time-off/{change.id}/decision',data={'csrf':csrf,'decision':'approve'})
     assert len(db.scalars(select(Audit).where(Audit.change_id==change.id,Audit.event=='approval_queued')).all())==1
+    # The test client reuses this session. A real request closes it, releasing
+    # the duplicate-decision row locks before the separate worker runs.
+    db.rollback()
     if worker_result!='timeout':
         monkeypatch.setattr('app.time_off.check_capacity',original)
     if worker_result=='full': blackout(db,0)

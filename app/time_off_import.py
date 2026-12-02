@@ -98,7 +98,9 @@ def process_imported(db, actor, change, api):
     from .time_off import check_capacity, interval, blackout_override_active
     from .weekly import local_today
     target=change.before.get('wiw_decision',2)
-    if target not in (2,4): raise WIWError('Invalid imported request decision.')
+    if target not in (1,2,4): raise WIWError('Invalid imported request decision.')
+    if target==1 and (change.status!='withdrawal_queued' or actor.id!=change.employee_id):
+        raise WIWError('Only the requester can cancel their pending imported request.')
     original=change.before['request']
     if change.event_id!=original['id']: raise WIWError('Imported request link changed.')
     current=api.call('GET',f'/2/requests/{change.event_id}').get('request')
@@ -118,6 +120,6 @@ def process_imported(db, actor, change, api):
         if (not record or signature(record)!=signature(original) or record.get('status')!=target
                 or record.get('user_status')!=target):
             raise WIWError('WIW did not confirm the original time-off request decision.')
-    change.status='applied' if target==2 else 'rejected'
-    audit(db,change,actor,'approved' if target==2 else 'rejected',{'wiw_id':change.event_id})
+    change.status='applied' if target==2 else 'withdrawn' if target==1 else 'rejected'
+    audit(db,change,actor,'approved' if target==2 else 'withdrawn' if target==1 else 'rejected',{'wiw_id':change.event_id})
     db.commit()
