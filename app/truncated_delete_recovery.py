@@ -18,7 +18,7 @@ from .weekly_workflow import dispatch_weekly
 from .wiw import WIWError
 
 
-def replacement_plan(original, current, deleted, truncated, effective, future, recovery_day, historical_external_ids=()):
+def replacement_plan(original, current, deleted, truncated, effective, future, recovery_day, historical_external_ids=(), recovery_at=None):
     """Validate observed changes, then preserve the original prefix exactly."""
     cutoff = datetime.combine(effective, time(), ZoneInfo(settings().business_timezone))
     old = {e['id']: e for e in original}
@@ -66,7 +66,8 @@ def replacement_plan(original, current, deleted, truncated, effective, future, r
     missing = wanted-kept
     today_start = datetime.combine(recovery_day, time(), cutoff.tzinfo)
     past_missing = Counter({key: count for key, count in missing.items()
-                            if datetime.fromisoformat(key[2]) <= today_start})
+                            if datetime.fromisoformat(key[2]) <= today_start
+                            or (recovery_at is not None and datetime.fromisoformat(key[1]) <= recovery_at)})
     missing -= past_missing
     if any(datetime.fromisoformat(key[1]) < today_start for key in missing):
         raise ValueError('A missing occurrence crosses today’s boundary; review manually.')
@@ -88,7 +89,7 @@ def replacement_plan(original, current, deleted, truncated, effective, future, r
     return operations, retained, len(restores), list(past_missing.elements())
 
 
-def repair_truncated_delete(db, actor, change_id, provider, apply=False):
+def repair_truncated_delete(db, actor, change_id, provider, apply=False, effective_date=None):
     existing=db.get(Change,change_id)
     if not existing: raise ValueError('Request not found.')
     employee=db.scalar(select(User).where(User.id==existing.employee_id).with_for_update())
@@ -97,7 +98,11 @@ def repair_truncated_delete(db, actor, change_id, provider, apply=False):
     if (not actor.active or actor.role not in ('manager','admin') or actor.id==employee.id
             or (actor.role!='admin' and not allowed(db,actor,change))):
         raise ValueError('An authorized manager or administrator is required.')
-    effective=date.fromisoformat(change.proposed['effective_date'])
+    original_effective=date.fromisoformat(change.proposed['effective_date'])
+    effective=date.fromisoformat(effective_date) if effective_date else original_effective
+    if effective != original_effective and (original_effective > local_today() or effective <= local_today()):
+        raise ValueError('Only an expired request may be moved to a future recovery date.')
+    proposed={**change.proposed, 'effective_date':effective.isoformat()}
     if (change.action!='weekly' or change.status!='needs_reconciliation' or change.dry_run is not False
             or change.manager_id is None or cfg.dry_run or cfg.wiw_mode!='live'
             or effective<=local_today() or not employee.active or employee.wiw_user_id!=change.wiw_user_id
@@ -162,14 +167,18 @@ def repair_truncated_delete(db, actor, change_id, provider, apply=False):
         if provider.get(event['id'],change.wiw_user_id)!=event:
             raise ValueError('WIW changed during inspection.')
     operations,retained,restored,past_missing=replacement_plan(original,current['availabilityevents'],deleted,
-        ops[count-1]['event_id'],effective,event_plan([change.proposed]),local_today(),historical_external_ids=external_ids)
+        ops[count-1]['event_id'],effective,event_plan([proposed]),local_today(),historical_external_ids=external_ids,recovery_at=datetime.now(timezone.utc))
     if canonical(provider.read(change.wiw_user_id,change.read_start,change.read_end))!=canonical(current):
         raise ValueError('WIW changed during inspection.')
     if not apply:
         return {'request':change.id,'start':effective.isoformat(),'restore_occurrences':restored,
                 'past_missing_occurrences_not_recreated':len(past_missing),
                 'updates':sum(op['action']=='update' for op in operations),
-                'new_schedule_events':len(event_plan([change.proposed])), 'writes_performed':False}
+                'new_schedule_events':len(event_plan([proposed])), 'writes_performed':False}
+    if effective != original_effective:
+        audit(db,change,actor,'recovery_start_changed',{'previous_start':original_effective.isoformat(),
+            'new_start':effective.isoformat(),'reason':'Owner-authorized expired request repair; requested hours unchanged.'})
+        change.proposed=proposed
     audit(db,change,actor,'recovery_plan',{'repair':'truncated_delete','approval_id':approval.id,
         'pre_write_state':current,'managed_event_snapshots':approval.details['managed_event_snapshots'],
         'retained_external_events':retained,'operations':operations,'weekly_schedule':change.proposed,

@@ -37,7 +37,9 @@ class Fake:
         assert change.status == 'applying' and change.manager_id == 2
         self.writes += 1
         if self.fail: raise WIWError('timeout')
-        return {'availabilityevent': {'id':100+self.writes, 'user_id':change.wiw_user_id, 'account_id':10, **operation['payload']}}
+        event = {'id':100+self.writes, 'user_id':change.wiw_user_id, 'account_id':10, **operation['payload']}
+        self.state = {'availabilityevents': self.state['availabilityevents'] + [event]}
+        return {'availabilityevent': event}
 
 
 def test_employee_submission_and_dry_run(client, db):

@@ -105,7 +105,8 @@ def test_hours_can_end_at_midnight():
     from app.weekly import blocked
     assert blocked(d.model_dump())==[(0,1320)]
 
-def test_full_live_replacement_preserves_approved_timeline(client,db,monkeypatch):
+@pytest.mark.parametrize('existing_has_started', [False, True])
+def test_full_live_replacement_preserves_approved_timeline(client,db,monkeypatch,existing_has_started):
     from app.models import Change
     from test_portal import token
     import copy
@@ -119,6 +120,10 @@ def test_full_live_replacement_preserves_approved_timeline(client,db,monkeypatch
             if op['action']=='delete':
                 del self.events[op['event_id']]
                 return {'success':True}
+            if op['action']=='update':
+                event={**self.events[op['event_id']], **op['payload']}
+                self.events[op['event_id']]=event
+                return {'availabilityevents':[copy.deepcopy(event)]}
             self.counter+=1
             event={'id':self.counter,'user_id':1,'account_id':10,**op['payload']}
             self.events[self.counter]=event
@@ -128,6 +133,11 @@ def test_full_live_replacement_preserves_approved_timeline(client,db,monkeypatch
     submit(client)
     decide(db,db.get(User,2),1,'approve','',provider)
     first_ids=set(provider.events)
+    if existing_has_started:
+        # Move the clock past the first schedule's start, as in the production failures.
+        current_day = local_today()+timedelta(days=35)
+        monkeypatch.setattr('app.weekly.local_today', lambda: current_day)
+        monkeypatch.setattr('app.weekly_workflow.local_today', lambda: current_day)
     csrf=sign_in(client)
     effective=(local_today()+timedelta(days=45)).isoformat()
     data={'csrf':csrf,'action':'weekly','effective_date':effective}
@@ -137,15 +147,35 @@ def test_full_live_replacement_preserves_approved_timeline(client,db,monkeypatch
     assert client.post('/requests',data=data).status_code==200
     decide(db,db.get(User,2),2,'approve','',provider)
     assert db.get(Change,2).status=='applied'
-    assert first_ids.isdisjoint(provider.events)
+    assert first_ids.issubset(provider.events)
+    assert not any(op['action']=='delete' for op in provider.calls)
     assert len(timeline(db,1,False))==2
-    assert len(db.scalars(select(ManagedEvent).where(ManagedEvent.active.is_(True))).all())==len(provider.events)
-    capped=[e for e in provider.events.values() if 'COUNT=' in e['recurrence']]
+    assert len(db.scalars(select(ManagedEvent).where(ManagedEvent.active.is_(True))).all())==len(provider.events)-len(first_ids)
+    capped=[e for e in provider.events.values() if 'UNTIL=' in e['recurrence']]
     assert capped
     for e in capped:
         assert all(t.date()<date.fromisoformat(effective) for t in rrulestr(e['recurrence'],dtstart=isoparse(e['start_time'])))
     audit=db.scalars(select(Audit).where(Audit.change_id==2,Audit.event=='approved')).one()
     assert {e['id'] for e in audit.details['managed_event_snapshots']}==first_ids
+    # Inserting an earlier schedule must keep the later approved schedule intact.
+    from app.event_identity import finite_occurrences
+    from datetime import datetime, time
+    from zoneinfo import ZoneInfo
+    later = [dict(e) for e in provider.events.values() if e['id'] not in first_ids]
+    monkeypatch.setattr(settings(), 'availability_request_limit_30_days', 10)
+    db.commit()
+    earlier = (date.fromisoformat(effective)-timedelta(days=7)).isoformat()
+    data.update(csrf=sign_in(client), effective_date=earlier)
+    for i in range(7): data[f'day_{i}_mode']='all_day'
+    assert client.post('/requests',data=data).status_code==200
+    decide(db,db.get(User,2),3,'approve','',provider)
+    assert db.get(Change,3).status=='applied'
+    cutoff = datetime.combine(date.fromisoformat(effective), time(), ZoneInfo('America/New_York'))
+    end = cutoff+timedelta(days=60)
+    expected = finite_occurrences(later, before=end)
+    actual = finite_occurrences(list(provider.events.values()), before=end)
+    assert {k:v for k,v in actual.items() if datetime.fromisoformat(k[1])>=cutoff} == dict(expected)
+
 
 def test_reconciliation_requires_complete_week(client,db,monkeypatch):
     from app.weekly_workflow import reconcile_weekly
@@ -225,3 +255,18 @@ def test_clock_change_split_preserves_finite_count(count):
     assert len(plan) == (1 if count == 1 else 2)
     if count > 1: assert plan[1]['recurrence'].endswith(f'COUNT={count-1}')
     assert payload['recurrence'].endswith(f'COUNT={count}')
+
+
+def test_success_responses_without_saved_events_do_not_mark_applied(client, db, monkeypatch):
+    from app.models import Change, WeeklySchedule
+    monkeypatch.setattr(settings(), 'dry_run', False)
+    submit(client)
+    class MissingWrites(Fake):
+        def read(self, *args): return {'availabilityevents': []}
+    provider = MissingWrites()
+    change = decide(db, db.get(User, 2), 1, 'approve', '', provider)
+    assert provider.writes > 0
+    assert change.status == 'needs_reconciliation'
+    assert not db.scalar(select(WeeklySchedule.id))
+    failure = db.scalar(select(Audit).where(Audit.event == 'write_uncertain'))
+    assert failure.details['final_verification'] is True

@@ -29,32 +29,32 @@ def approve_weekly(db, actor, change, note, provider, replace_existing=False):
         audit(db, change, actor, 'conflict', {'current':current, 'timeline_ids':timeline_ids(rows)})
         db.commit()
         return change
-    known = {m.event_id for m in managed}
     effective = date.fromisoformat(change.proposed['effective_date'])
     from .legacy_availability import handover
     try:
         legacy_operations, retained = handover(
-            [e for e in current['availabilityevents'] if e['id'] not in known], effective)
+            current['availabilityevents'], effective)
     except ValueError as exc:
         raise HTTPException(409, str(exc))
     if effective <= local_today():
         raise HTTPException(409, 'The start date has passed. Submit a request with a future start date.')
-    profiles = {r.effective_date.isoformat():display_schedule(r) for r in rows}
+    profiles = {r.effective_date.isoformat():display_schedule(r) for r in rows
+                if r.effective_date >= effective}
     profiles[effective.isoformat()] = change.proposed
     try:
-        payloads = event_plan(list(profiles.values()))
+        payloads = event_plan(list(profiles.values()), today=effective)
     except ValueError as exc:
         raise HTTPException(422, str(exc))
     for operation in legacy_operations:
         if operation['action'] == 'update': operation['rfc_dates'] = True
-    operations = (legacy_operations + [{'action':'delete', 'event_id':m.event_id} for m in managed] +
+    operations = (legacy_operations +
                   [{'action':'create', 'payload':p, 'rfc_dates':True} for p in payloads])
     change.manager_id, change.manager_note, change.dry_run = actor.id, note, dry_run
     change.status = 'approved_dry_run' if dry_run else 'applying'
     audit(db, change, actor, 'approved', {'note':note,'dry_run':dry_run,'pre_write_state':current,
         'managed_event_snapshots':fresh, 'retained_external_events':retained, 'replace_existing':bool(legacy_operations), 'operations':operations, 'weekly_schedule':change.proposed})
     db.commit()
-    return dispatch_weekly(db, actor, change, operations, provider, preserved_events=retained if legacy_operations else None)
+    return dispatch_weekly(db, actor, change, operations, provider, preserved_events=retained)
 
 
 def dispatch_weekly(db, actor, change, operations, provider, start_index=0, verify_complete=False, final_events=None, preserved_events=None):
@@ -108,6 +108,12 @@ def dispatch_weekly(db, actor, change, operations, provider, start_index=0, veri
                 audit(db, change, actor, 'write_uncertain', {'reason':str(exc), 'final_verification':True})
                 db.commit()
                 return change
+        # Retained history is verified above and must not be deleted on the next approval.
+        if preserved_events is not None:
+            retained_ids = {e['id'] for e in preserved_events}
+            for item in managed:
+                if item.event_id in retained_ids:
+                    item.active = False
         change.status = 'applied'
         audit(db, change, actor, 'applied', {'operation_count':len(operations)})
     db.add(WeeklySchedule(change_id=change.id, employee_id=change.employee_id,

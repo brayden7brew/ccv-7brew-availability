@@ -52,7 +52,7 @@ def test_refuses_unexplained_changes(mutation):
     with pytest.raises(ValueError): plan(old,current,future)
 
 
-@pytest.mark.parametrize('external_case', ['none', 'historical', 'window', 'changed', 'future', 'unaccounted'])
+@pytest.mark.parametrize('external_case', ['none', 'historical', 'window', 'changed', 'future', 'unaccounted', 'rescheduled'])
 def test_preview_then_apply_journals_and_verifies_complete_repair(db,monkeypatch,external_case):
     from datetime import datetime, timezone
     from sqlalchemy import select
@@ -65,9 +65,13 @@ def test_preview_then_apply_journals_and_verifies_complete_repair(db,monkeypatch
     monkeypatch.setattr(settings(),'wiw_mode','live')
     monkeypatch.setattr('app.truncated_delete_recovery.local_today',lambda:date(2026,11,11))
     monkeypatch.setattr('app.weekly.local_today',lambda:date(2026,11,11))
+    class Clock(datetime):
+        @classmethod
+        def now(cls,tz=None): return datetime(2026,11,11,5,tzinfo=timezone.utc)
+    monkeypatch.setattr('app.truncated_delete_recovery.datetime',Clock)
     old,current,future=state()
     external=[]
-    if external_case != 'none':
+    if external_case not in ('none','rescheduled'):
         external=[dict(id=139,type=1,start_time='2026-08-03T00:00:00-04:00',
             end_time='2026-08-04T00:00:00-04:00',all_day=True,
             recurrence='FREQ=WEEKLY;UNTIL=20261102T045959Z;BYDAY=MO')]
@@ -125,11 +129,23 @@ def test_preview_then_apply_journals_and_verifies_complete_repair(db,monkeypatch
         with pytest.raises(ValueError): repair_truncated_delete(db,actor,change.id,api,apply=True)
         assert not api.writes and change.status=='needs_reconciliation'
         return
-    preview=repair_truncated_delete(db,actor,change.id,api)
-    assert preview['restore_occurrences']==3 and preview['past_missing_occurrences_not_recreated']==3
+    kwargs={}
+    if external_case=='rescheduled':
+        monkeypatch.setattr('app.truncated_delete_recovery.local_today',lambda:date(2026,11,22))
+        kwargs={'effective_date':'2026-11-23'}
+    preview=repair_truncated_delete(db,actor,change.id,api,**kwargs)
+    if external_case!='rescheduled':
+        assert preview['restore_occurrences']==3 and preview['past_missing_occurrences_not_recreated']==3
+    else:
+        assert preview['start']=='2026-11-23'
+        assert change.proposed==proposed
     assert not api.writes and change.status=='needs_reconciliation'
-    result=repair_truncated_delete(db,actor,change.id,api,apply=True)
+    result=repair_truncated_delete(db,actor,change.id,api,apply=True,**kwargs)
     assert result.status=='applied'
+    if external_case=='rescheduled':
+        assert result.proposed['effective_date']=='2026-11-23'
+        assert result.proposed['days']==proposed['days']
+        assert db.scalar(select(Audit).where(Audit.change_id==change.id,Audit.event=='recovery_start_changed'))
     for event in external:
         assert api.events[event['id']] == next(e for e in current if e['id']==event['id'])
         assert not any(op.get('event_id') == event['id'] for op in api.writes)
@@ -162,3 +178,14 @@ def test_november_15_repair_preserves_legacy_history_and_saturday():
     assert all(event in retained for event in legacy)
     saturday=finite_occurrences([e for e in retained if e['id']==592])
     assert {key[1][:10] for key in saturday}=={'2026-11-07','2026-11-14'}
+
+
+def test_repair_does_not_recreate_occurrence_that_already_started_today():
+    from datetime import datetime, timezone
+    old,current,future=state()
+    ops,retained,restored,past=replacement_plan(old,current,{683,684},688,
+        date(2026,11,22),future,date(2026,11,17),
+        recovery_at=datetime(2026,11,17,18,tzinfo=timezone.utc))
+    assert restored == 0
+    assert not any(op['action']=='create' and op['payload'] != future[0] for op in ops)
+    assert any(key[1].startswith('2026-11-17') for key in past)

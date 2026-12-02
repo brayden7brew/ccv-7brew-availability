@@ -55,6 +55,10 @@ def decide(db, actor, change_id, decision, note, provider=None, replace_existing
         Change.id != change.id, Change.action == 'weekly', Change.status.in_(['queued', 'preparing', 'applying', 'needs_reconciliation'])))
     if unresolved:
         raise HTTPException(409, 'An earlier write needs reconciliation before another approval.')
+    from datetime import date
+    from .weekly import local_today
+    if date.fromisoformat(change.proposed['effective_date']) <= local_today():
+        raise HTTPException(409, 'The start date has passed. Submit a request with a future start date.')
     from .config import settings
     if enqueue:
         change.status, change.manager_id, change.manager_note = 'queued', actor.id, note

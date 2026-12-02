@@ -15,12 +15,15 @@ def test_own_submission(role,dry,fail,client,db,monkeypatch):
     monkeypatch.setattr(settings(),'email_enabled',True)
     class Provider:
         writes=0
-        def read(self,*args): return {'availabilityevents':[]}
+        def __init__(self): self.events=[]
+        def read(self,*args): return {'availabilityevents':list(self.events)}
         def weekly_operation(self,change,op):
             assert change.manager_id==change.employee_id==1
             self.writes+=1
             if fail: raise WIWError('Unavailable')
-            return {'availabilityevent':{'id':100+self.writes,'user_id':1,'account_id':10,**op['payload']}}
+            event={'id':100+self.writes,'user_id':1,'account_id':10,**op['payload']}
+            self.events.append(event)
+            return {'availabilityevent':event}
     provider=Provider(); monkeypatch.setattr('app.main.WIW',lambda:provider)
     sign_in(client)
     form=client.get('/requests/new')

@@ -110,3 +110,20 @@ def test_two_postgres_workers_cannot_claim_same_approval(client,db,monkeypatch):
         finally: release.set()
         assert first.result(10)==1
     assert provider.writes==2
+
+
+@pytest.mark.parametrize('days_ago', [0, 1, 30])
+def test_expired_start_is_rejected_before_queue_or_wiw(client, db, days_ago):
+    from datetime import timedelta
+    from fastapi import HTTPException
+    from app.weekly import local_today
+    submit(client)
+    change = db.get(Change, 1)
+    change.proposed = {**change.proposed, 'effective_date': (local_today()-timedelta(days=days_ago)).isoformat()}
+    db.commit()
+    provider = Fake()
+    with pytest.raises(HTTPException, match='start date has passed'):
+        decide(db, db.get(User, 2), 1, 'approve', '', provider, enqueue=True)
+    assert change.status == 'pending'
+    assert provider.writes == 0
+    assert not db.scalar(select(Audit.id).where(Audit.event == 'approval_queued'))

@@ -68,6 +68,7 @@ def main():
     trunc.add_argument('--id', type=int, required=True)
     trunc.add_argument('--manager-email', required=True)
     trunc.add_argument('--apply', action='store_true')
+    trunc.add_argument('--effective-date', help='Explicit new future start for an expired request; keeps requested hours.')
     reconcile = commands.add_parser('reconcile')
     reconcile.add_argument('--id', type=int, required=True)
     reconcile.add_argument('--manager-email', required=True)
@@ -187,7 +188,7 @@ def main():
                 User.role.in_(['manager','admin']), User.active.is_(True)))
             if not actor: raise SystemExit('Active manager or administrator required.')
             try:
-                result = repair_truncated_delete(db, actor, args.id, WIW(), apply=args.apply)
+                result = repair_truncated_delete(db, actor, args.id, WIW(), apply=args.apply, effective_date=args.effective_date)
             except (ValueError, WIWError) as exc: raise SystemExit(str(exc))
             if args.apply: print(f'Request #{result.id}: {result.status}')
             else: print(result)
