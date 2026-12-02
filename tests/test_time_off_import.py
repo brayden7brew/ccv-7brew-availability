@@ -1,0 +1,114 @@
+from copy import deepcopy
+from datetime import datetime,time,timedelta
+from zoneinfo import ZoneInfo
+import pytest
+from sqlalchemy import select
+from sqlalchemy.orm import sessionmaker
+from app.config import settings
+from app.models import User,Change,Audit,EmailOutbox,TimeOffSettings
+from app.time_off_import import import_requests
+from app.time_off import process_time_off
+from app.weekly import local_today
+from app.wiw import WIWError
+from test_portal import sign_in
+
+
+class API:
+    def __init__(self, full=True):
+        start=datetime.combine(local_today()+timedelta(days=20),time(),ZoneInfo('America/New_York'))
+        if not full: start+=timedelta(hours=16)
+        end=start+timedelta(days=2,seconds=-1) if full else start.replace(hour=23,minute=59)
+        self.record={'id':901,'account_id':settings().wiw_account_id,'user_id':1,'type_id':888,
+            'type_label':'Salaried PTO','paid':False,'status':0,'user_status':0,'is_all_day':int(full),
+            'start_time':start.isoformat(),'end_time':end.isoformat(),'created_at':datetime.now().astimezone().isoformat()}
+        self.calls=[];self.fail=None
+    def call(self,method,path,**kwargs):
+        self.calls.append((method,path,kwargs))
+        assert path=='/2/requests/901'
+        if method=='PUT':
+            assert kwargs['payload'] in ({'status':2},{'status':4})
+            if self.fail=='write': raise WIWError('Timeout')
+            self.record.update(status=kwargs['payload']['status'],user_status=kwargs['payload']['status'])
+            if self.fail=='changed': self.record['type_id']=999
+        if method=='GET' and self.fail=='readback' and self.record['status']!=0: raise WIWError('Timeout')
+        return {'request':deepcopy(self.record),'messages':[
+            {'user_id':1,'request_id':901,'actor':0,'content':'Family trip'},
+            {'user_id':2,'request_id':901,'actor':0,'content':'Manager message'}]}
+
+
+@pytest.fixture
+def ready(db,monkeypatch):
+    monkeypatch.setattr(settings(),'dry_run',False)
+    monkeypatch.setattr(settings(),'wiw_mode','live')
+    db.get(User,2).role='admin'
+    db.add(TimeOffSettings(id=1,enabled=True,everyone=True))
+    db.commit()
+    return db.get(User,2)
+
+
+@pytest.mark.parametrize('full',[True,False])
+def test_import_preview_preserves_details_and_is_idempotent(db,ready,full):
+    api=API(full)
+    assert import_requests(db,ready,[901],api)[0]['result']=='ready'
+    assert not db.scalar(select(Change.id))
+    import_requests(db,ready,[901],api,apply=True)
+    change=db.scalar(select(Change))
+    assert change.status=='pending' and change.event_id==901
+    assert change.proposed['full_day']==full
+    assert change.employee_note=='Family trip'
+    assert change.before['request']['type_id']==888
+    assert change.before['request']['end_time']==api.record['end_time']
+    assert import_requests(db,ready,[901],api,apply=True)[0]['result']=='already linked'
+    assert len(list(db.scalars(select(Change))))==1
+    assert not db.scalar(select(EmailOutbox.id))
+    assert all(call[0]=='GET' for call in api.calls)
+
+
+@pytest.mark.parametrize('decision,target',[('approve',2),('reject',4)])
+@pytest.mark.parametrize('failure',[None,'write','readback','changed','stale'])
+def test_decision_updates_original_and_never_replays(client,db,ready,monkeypatch,decision,target,failure):
+    api=API();import_requests(db,ready,[901],api,apply=True)
+    change=db.scalar(select(Change));csrf=sign_in(client,'manager@test.local')
+    monkeypatch.setattr('app.time_off.WIW',lambda:api)
+    response=client.post(f'/time-off/{change.id}/decision',data={'csrf':csrf,'decision':decision},follow_redirects=False)
+    assert response.status_code==303 and change.status=='queued'
+    api.fail=failure
+    if failure=='stale': api.record['user_status']=api.record['status']=1
+    factory=sessionmaker(db.bind,expire_on_commit=False)
+    assert process_time_off(factory,lambda:api)==1
+    db.expire_all()
+    expected=('applied' if target==2 else 'rejected') if failure is None else 'approval_failed' if failure=='stale' else 'needs_reconciliation'
+    assert db.get(Change,change.id).status==expected
+    writes=[c for c in api.calls if c[0]!='GET']
+    assert len(writes)==(0 if failure=='stale' else 1)
+    assert not any(c[0]=='POST' for c in api.calls)
+    assert process_time_off(factory,lambda:api)==0
+
+
+@pytest.mark.parametrize('mutation',['inactive','account','status','overlap'])
+def test_invalid_import_does_not_create_request(db,ready,mutation):
+    api=API()
+    if mutation=='inactive': db.get(User,1).active=False;db.commit()
+    if mutation=='account': api.record['account_id']=-1
+    if mutation=='status': api.record['status']=2
+    if mutation=='overlap':
+        import_requests(db,ready,[901],api,apply=True)
+        change=db.scalar(select(Change));change.event_id=None;change.status='applied';db.commit()
+        result=import_requests(db,ready,[901],api,apply=True)
+        assert result[0]['result']=='overlap; skipped'
+        assert len(list(db.scalars(select(Change))))==1
+        return
+    with pytest.raises(ValueError): import_requests(db,ready,[901],api,apply=True)
+    assert not db.scalar(select(Change.id))
+
+
+def test_exact_pending_duplicate_is_linked_without_new_submission(db,ready):
+    api=API();import_requests(db,ready,[901],api,apply=True)
+    change=db.scalar(select(Change));change.event_id=None;change.before={};change.employee_note='Portal reason';db.commit()
+    report=import_requests(db,ready,[901],api)
+    assert report[0]['result']=='ready to link' and change.event_id is None
+    report=import_requests(db,ready,[901],api,apply=True)
+    assert report[0]['result']=='linked'
+    assert len(list(db.scalars(select(Change))))==1
+    assert change.status=='pending' and change.event_id==901
+    assert 'Portal reason' in change.employee_note and 'Family trip' in change.employee_note

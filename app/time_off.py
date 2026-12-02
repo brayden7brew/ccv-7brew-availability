@@ -294,7 +294,12 @@ def decision_checked(request,change_id,db,form):
     action=form.get('decision');note=str(form.get('note','')).strip()
     if action not in ('approve','reject') or len(note)>2000: raise HTTPException(422,'Choose approve or decline.')
     change.manager_id=user.id;change.manager_note=note
-    if action=='reject':
+    from .time_off_import import imported
+    if action=='reject' and imported(change):
+        change.before={**change.before,'wiw_decision':4}
+        change.status='queued';change.dry_run=settings().dry_run
+        audit(db,change,user,'decline_queued',{'note':note})
+    elif action=='reject':
         change.status='rejected';audit(db,change,user,'rejected',{'note':note})
     else:
         if interval(change.proposed)[0].date()<=local_today(): raise HTTPException(409,'The requested date has passed.')
@@ -418,7 +423,12 @@ def process_time_off(factory=SessionLocal,api_factory=WIW):
                 raise HTTPException(403,'Manager access changed before processing.')
             if (not person.active or person.location!=change.location or person.wiw_user_id!=change.wiw_user_id
                 or change.dry_run!=settings().dry_run): raise HTTPException(409,'Employee mapping or mode changed.')
-            api=api_factory();check_capacity(db,api,person,change.proposed,exclude=change.id)
+            api=api_factory()
+            from .time_off_import import imported, process_imported
+            if imported(change):
+                process_imported(db,actor,change,api)
+                return 1
+            check_capacity(db,api,person,change.proposed,exclude=change.id)
             a,b=interval(change.proposed)
             if a.date()<=local_today(): raise HTTPException(409,'The requested date has passed.')
             if change.dry_run:

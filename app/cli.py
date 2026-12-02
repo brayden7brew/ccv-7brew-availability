@@ -74,9 +74,18 @@ def main():
     reconcile.add_argument('--manager-email', required=True)
     reconcile.add_argument('--outcome', choices=['applied','not-applied'], required=True)
     reconcile.add_argument('--note', required=True)
+    imp = commands.add_parser('import-time-off')
+    imp.add_argument('--ids', type=int, nargs='+', required=True)
+    imp.add_argument('--admin-email', required=True)
+    imp.add_argument('--apply', action='store_true')
     args = parser.parse_args()
     with SessionLocal() as db:
-        if args.command == 'create-user':
+        if args.command == 'import-time-off':
+            from .time_off_import import import_requests
+            actor=db.scalar(select(User).where(User.email==args.admin_email.lower().strip()))
+            if not actor: raise SystemExit('Administrator not found.')
+            for row in import_requests(db,actor,args.ids,WIW(),apply=args.apply): print(row)
+        elif args.command == 'create-user':
             from .locations import lock_admin_changes, check_admin_cap
             lock_admin_changes(db)
             if args.role == 'admin': check_admin_cap(db)

@@ -38,6 +38,6 @@
 {% else %}<p class="muted">No stands assigned.</p>{% endfor %}
 </details>
 {% endif %}
-{% if personal_access %}<h2>Time-off requests</h2><div class="cards">{% for row in rows %}<a class="card request" href="/time-off/{{ row.id }}"><span class="badge">{{ status_labels.get(row.status,row.status|replace('_',' ')) }}</span><h3>{{ names[row.employee_id] }}</h3><p>{{ row.proposed|time_off_label }}</p><small>{{ row.location }} · {{ 'Full day(s)' if row.proposed.full_day else 'Partial day' }}</small></a>{% else %}<p>No time-off requests yet.</p>{% endfor %}</div>
+{% if personal_access %}<h2>Time-off requests</h2><div class="cards">{% for row in rows %}<a class="card request" href="/time-off/{{ row.id }}"><span class="badge">{{ 'Declined · waiting to sync' if row.status in ['queued','applying','preparing'] and row.before.wiw_decision == 4 else status_labels.get(row.status,row.status|replace('_',' ')) }}</span><h3>{{ names[row.employee_id] }}</h3><p>{{ row.proposed|time_off_label }}</p><small>{{ row.location }} · {{ 'Full day(s)' if row.proposed.full_day else 'Partial day' }}</small></a>{% else %}<p>No time-off requests yet.</p>{% endfor %}</div>
 {% endif %}
 <script src="/static/time-off.js" defer></script>{% endblock %}
