@@ -562,3 +562,40 @@ def test_capacity_timeout_saves_no_request(client,db,pilot,monkeypatch):
     assert response.status_code==503
     assert 'took too long' in response.text
     assert db.scalar(select(Change).where(Change.action=='time_off')) is None
+
+
+@pytest.mark.parametrize('worker_result',['ok','full','timeout'])
+def test_approval_capacity_timeout_defers_to_worker(client,db,pilot,monkeypatch,worker_result):
+    change=request(client,db)
+    monkeypatch.setattr(settings(),'dry_run',False)
+    monkeypatch.setattr(settings(),'wiw_mode','live')
+    def timeout(*args,**kwargs):
+        raise WIWError('When I Work took too long to respond.',reason='timeout')
+    original=__import__('app.time_off',fromlist=['check_capacity']).check_capacity
+    monkeypatch.setattr('app.time_off.check_capacity',timeout)
+    csrf=sign_in(client,'manager@test.local')
+    response=client.post(f'/time-off/{change.id}/decision',data={'csrf':csrf,'decision':'approve'},follow_redirects=False)
+    assert response.status_code==303 and response.headers['location']=='/time-off'
+    db.refresh(change);assert change.status=='queued'
+    assert db.scalar(select(Audit.id).where(Audit.change_id==change.id,Audit.event=='capacity_check_deferred'))
+    # Repeated clicks cannot enqueue or write the same approval again.
+    client.post(f'/time-off/{change.id}/decision',data={'csrf':csrf,'decision':'approve'})
+    assert len(db.scalars(select(Audit).where(Audit.change_id==change.id,Audit.event=='approval_queued')).all())==1
+    if worker_result!='timeout':
+        monkeypatch.setattr('app.time_off.check_capacity',original)
+    if worker_result=='full': blackout(db,0)
+    api=API()
+    assert process_time_off(sessionmaker(db.bind,expire_on_commit=False),lambda:api)==1
+    db.refresh(change)
+    assert change.status==('applied' if worker_result=='ok' else 'approval_failed')
+    assert len(api.writes)==(1 if worker_result=='ok' else 0)
+
+
+def test_approval_auth_failure_is_not_deferred(client,db,pilot,monkeypatch):
+    change=request(client,db)
+    def broken(*args,**kwargs): raise WIWError('Connection needs attention',reason='authentication')
+    monkeypatch.setattr('app.time_off.check_capacity',broken)
+    csrf=sign_in(client,'manager@test.local')
+    response=client.post(f'/time-off/{change.id}/decision',data={'csrf':csrf,'decision':'approve'})
+    assert response.status_code==503
+    db.refresh(change);assert change.status=='pending'

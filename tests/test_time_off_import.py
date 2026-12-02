@@ -112,3 +112,21 @@ def test_exact_pending_duplicate_is_linked_without_new_submission(db,ready):
     assert len(list(db.scalars(select(Change))))==1
     assert change.status=='pending' and change.event_id==901
     assert 'Portal reason' in change.employee_note and 'Family trip' in change.employee_note
+
+
+def test_imported_approval_timeout_queues_then_updates_original(client,db,ready,monkeypatch):
+    api=API();import_requests(db,ready,[901],api,apply=True)
+    change=db.scalar(select(Change))
+    from app.time_off import check_capacity
+    def timeout(*args,**kwargs): raise WIWError('Slow WIW',reason='timeout')
+    monkeypatch.setattr('app.time_off.check_capacity',timeout)
+    csrf=sign_in(client,'manager@test.local')
+    response=client.post(f'/time-off/{change.id}/decision',data={'csrf':csrf,'decision':'approve'},follow_redirects=False)
+    assert response.status_code==303
+    db.refresh(change);assert change.status=='queued'
+    assert not any(method!='GET' for method,_,_ in api.calls)
+    monkeypatch.setattr('app.time_off.check_capacity',check_capacity)
+    assert process_time_off(sessionmaker(db.bind,expire_on_commit=False),lambda:api)==1
+    db.refresh(change);assert change.status=='applied'
+    writes=[(method,path) for method,path,_ in api.calls if method!='GET']
+    assert writes==[('PUT','/2/requests/901')]

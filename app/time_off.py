@@ -317,7 +317,13 @@ def decision_checked(request,change_id,db,form):
         change.status='rejected';audit(db,change,user,'rejected',{'note':note})
     else:
         if interval(change.proposed)[0].date()<=local_today(): raise HTTPException(409,'The requested date has passed.')
-        check_capacity(db,interactive_api(),person,change.proposed)
+        try:
+            check_capacity(db,interactive_api(),person,change.proposed)
+        except WIWError as exc:
+            if exc.reason!='timeout': raise
+            # Only reads have occurred. The worker repeats this check before any
+            # WIW write, including for requests imported from WIW.
+            audit(db,change,user,'capacity_check_deferred',{'reason':'timeout'})
         change.status='queued';change.dry_run=settings().dry_run
         audit(db,change,user,'approval_queued',{'note':note})
     db.commit();return RedirectResponse('/time-off',303)
