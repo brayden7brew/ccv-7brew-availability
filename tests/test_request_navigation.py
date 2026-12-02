@@ -17,7 +17,7 @@ def test_request_navigation_by_role_and_exceptions(client,db,monkeypatch,role,wi
     html=client.get('/requests').text
     header=html.split('</header>')[0]
     assert ('href="/availability" class="nav-link">My availability' in header)==separate
-    assert ('My availability &amp; requests' in header)==(not separate)
+    assert ('Availability &amp; Time off' in header)==(not separate)
     assert 'class="nav-link" href="/time-off">Time off' not in header
     assert 'aria-label="Request type"' in html
     assert 'href="/requests" aria-current="page">Availability' in html
@@ -42,6 +42,6 @@ def test_named_admin_employee_preview_uses_combined_view(client,db):
     csrf=sign_in(client)
     client.post('/employee-view',data={'csrf':csrf})
     html=client.get('/requests').text
-    assert 'My availability &amp; requests' in html
+    assert 'Availability &amp; Time off' in html
     assert 'id="calendar-heading"' in html
     assert 'href="/availability" class="nav-link">My availability' not in html.split('</header>')[0]
