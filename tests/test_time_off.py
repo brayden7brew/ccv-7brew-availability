@@ -145,7 +145,8 @@ def test_durable_wiw_creation_and_no_replay(client,db,pilot,monkeypatch,failure)
 
 def test_capacity_reservation_stops_second_approval(client,db,pilot,monkeypatch):
     first=request(client,db)
-    # Second person at the same primary stand, not a secondary-stand employee.
+    # Second employee at the same primary stand, not a secondary-stand employee.
+    db.get(User,3).role='employee'
     db.get(User,3).location='North';db.get(User,3).time_off_access=True;db.commit()
     csrf=sign_in(client,'other@test.local');assert client.post('/time-off',data=data(csrf)).status_code==200
     second=db.scalar(select(Change).where(Change.employee_id==3))

@@ -16,6 +16,7 @@ from .weekly import local_today
 from .workflow import audit
 from .wiw import WIW, WIWError
 from .time_off_wiw import read_requests, unpaid_type, verify
+from .time_off_policy import is_brenda, requires_brenda
 
 router=APIRouter()
 PERIODS={'all_day':(5,23,'Whole day · 5 AM–close'),'morning':(5,12,'Morning · 5 AM–noon'),'afternoon':(12,17,'Afternoon · noon–5 PM'),
@@ -62,8 +63,11 @@ def can_manage_all_blackouts(db,user):
     return bool(locations and locations.issubset(set(blackout_stands(db,user))))
 
 
-def can_review(db,user,change):
-    return (user.role in ('manager','admin') and change.location in stands(db,user)
+def can_review(db,user,change,locations=None):
+    person=db.get(User,change.employee_id)
+    if requires_brenda(person):
+        return is_brenda(user) and user.id!=change.employee_id
+    return (user.active and user.role in ('manager','admin') and change.location in (stands(db,user) if locations is None else locations)
             and (user.id!=change.employee_id or user.role=='admin'))
 
 
@@ -223,16 +227,21 @@ def index(request:Request,db=Depends(get_db)):
     user=actor_for(request,db,management=True);locations=stands(db,user)
     manage_locations=blackout_stands(db,user)
     rows=db.scalars(select(Change).where(Change.action=='time_off',
-        or_(Change.employee_id==user.id,Change.location.in_(locations)),
+        or_(Change.employee_id==user.id,Change.location.in_(locations),is_brenda(user)),
         ~select(Audit.id).where(Audit.change_id==Change.id,Audit.event=='employee_archived').exists()
-        ).order_by(Change.created.desc()).limit(100)).all()
-    names=dict(db.execute(select(User.id,User.name).where(User.id.in_({c.employee_id for c in rows}))).all())
+        ).order_by(Change.created.desc(),Change.id.desc())).all()
+    people={p.id:p for p in db.scalars(select(User).where(User.id.in_({c.employee_id for c in rows})))}
+    rows=[c for c in rows if c.employee_id==user.id or can_review(db,user,c,locations)]
+    names={p.id:p.name for p in people.values()}
+    manager_rows=[c for c in rows if requires_brenda(people[c.employee_id])]
+    employee_rows=[c for c in rows if not requires_brenda(people[c.employee_id])]
     blackouts=db.scalars(select(Blackout).where(Blackout.location.in_(manage_locations),
                        Blackout.day>=local_today()).order_by(Blackout.day,Blackout.location,Blackout.period)).all() if manage_locations else []
     blackout_counts=blackout_request_counts(db,blackouts)
     personal_access=enabled(db,user)
     if not personal_access: rows=[]
     return page(request,'time_off.html',user=user,rows=rows,names=names,blackouts=blackouts,
+        brenda_view=is_brenda(user),manager_rows=manager_rows,employee_rows=employee_rows,
         can_manage_all_blackouts=can_manage_all_blackouts(db,user),personal_access=personal_access,locations=locations,manage_locations=manage_locations,periods=PERIODS,blackout_label=blackout_label,blackout_counts=blackout_counts,earliest=local_today()+timedelta(days=14),
         processing=any(c.status in ('queued','preparing','applying') for c in rows))
 

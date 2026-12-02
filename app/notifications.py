@@ -30,6 +30,10 @@ def enqueue_notifications(db, change, event):
             User.active.is_(True), User.role.in_(['manager','admin']), User.id!=employee.id,
             select(Scope.id).where(Scope.manager_id==User.id,
                 Scope.location == change.location).exists())))
+        if change.action=='time_off':
+            from .time_off import can_review
+            recipients=[u for u in db.scalars(select(User).where(User.active.is_(True),
+                User.role.in_(['manager','admin']))) if can_review(db,u,change)]
         subject=f'{employee.name} requested an availability change'
         text=f'{employee.name} submitted new weekly availability starting {change.proposed.get("effective_date", "the requested date")}.\nLocations: {", ".join(assigned_locations(change))}.\nPlease sign in to review and approve or decline.'
     else:
