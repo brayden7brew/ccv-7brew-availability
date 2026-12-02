@@ -1,0 +1,6 @@
+{% from 'weekly_table.html' import week_table %}
+{% include 'availability_description.html' %}
+{% include 'availability_calendar.html' %}
+{% if cfg.dry_run %}<p class="banner">Test mode: portal approvals are simulated. The calendar shows your actual When I Work hours.</p>{% endif %}
+{% if current %}<details class="card"><summary>My {{ 'simulated' if cfg.dry_run else 'approved' }} weekly pattern · started {{ current.effective_date|date_label }}</summary>{{ week_table(current, days) }}</details>{% endif %}
+{% for schedule in upcoming %}<details class="card"><summary>{{ 'Simulated' if cfg.dry_run else 'Approved' }} change · starts {{ schedule.effective_date|date_label }}</summary>{{ week_table(schedule, days) }}<a href="/requests/{{ schedule.change_id }}">View request</a></details>{% endfor %}

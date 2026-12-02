@@ -70,8 +70,11 @@ async def headers(request, call_next):
 
 def page(request, name, status_code=200, **context):
     request.session.setdefault('csrf', secrets.token_urlsafe(32))
+    from .time_off_policy import requires_brenda
+    user=context.get('user')
+    separate_availability=bool(user and requires_brenda(user) and not request.session.get('employee_view'))
     return templates.TemplateResponse(request=request, name=name, status_code=status_code, context={
-        'csrf': request.session['csrf'], 'cfg': cfg, **context})
+        'csrf': request.session['csrf'], 'cfg': cfg, 'separate_availability':separate_availability, **context})
 
 @app.exception_handler(HTTPException)
 async def http_error(request, exc):
@@ -211,7 +214,10 @@ def dashboard(request: Request, page_number: int = 1, db=Depends(get_db)):
         or_(Change.status != 'pending', Change.employee_id != user.id))
         .order_by(Change.created.desc(), Change.id.desc())).all() if page_number == 1 and user.role in ('manager','admin') else []
     names = {u.id: u.name for u in db.scalars(select(User).where(User.id.in_({c.employee_id for c in [*changes, *attention]}))).all()}
-    return page(request, 'dashboard.html', processing=any(c.status in ('queued','preparing','applying') for c in changes), user=user, changes=changes, attention=attention, names=names, page_number=page_number, usage=request_usage(db, user.id),
+    from .time_off_policy import requires_brenda
+    combined=not requires_brenda(user) or request.session.get('employee_view',False)
+    availability_data=availability_context(request,db,user) if combined else {}
+    return page(request, 'dashboard.html', combined_availability=combined, **availability_data, processing=any(c.status in ('queued','preparing','applying') for c in changes), user=user, changes=changes, attention=attention, names=names, page_number=page_number, usage=request_usage(db, user.id),
         employee_usage={i:request_usage(db, i) for i in names})
 
 def date_range(start=None, end=None):

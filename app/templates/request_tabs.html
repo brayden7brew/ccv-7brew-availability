@@ -1,0 +1,4 @@
+<nav class="request-tabs" aria-label="Request type">
+{% if user.availability_access or user.role=='admin' %}<a href="/requests"{% if not request.url.path.startswith('/time-off') %} aria-current="page"{% endif %}>Availability</a>{% endif %}
+{% if user.time_off_visible %}<a href="/time-off"{% if request.url.path.startswith('/time-off') %} aria-current="page"{% endif %}>Time off</a>{% endif %}
+</nav>
