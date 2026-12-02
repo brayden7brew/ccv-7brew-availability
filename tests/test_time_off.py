@@ -96,7 +96,7 @@ def test_scoping_duplicates_and_no_generic_decision_bypass(client,db,pilot):
 def test_blackout_blocks_submission_and_counts_normal_availability(client,db,pilot,monkeypatch):
     api=API();row=blackout(db,1)
     zone=ZoneInfo(settings().business_timezone);a=datetime.combine(row.day,time(5),zone)
-    api.events[2]=[{'type':1,'start_time':a.isoformat(),'end_time':a.replace(hour=6).isoformat(),'all_day':False}]
+    api.events[2]=[{'type':1,'start_time':a.isoformat(),'end_time':a.replace(hour=23).isoformat(),'all_day':False}]
     monkeypatch.setattr('app.time_off.WIW',lambda:api)
     csrf=sign_in(client)
     response=client.post('/time-off',data=data(csrf))
@@ -185,7 +185,7 @@ def test_distinct_people_primary_stand_and_period_boundaries(client,db,pilot,mon
     row.period='evening';row.evening_end=22
     api.events[1]=[{'type':1,'start_time':day.replace(hour=22).isoformat(),
         'end_time':day.replace(hour=23).isoformat()}]
-    expected={1} if row.day.weekday() in (4,5) else set()
+    expected=set()  # An hour unavailable never consumes a whole-day spot.
     assert blocked_people(db,api,row,[],{})[0]==expected
     row.evening_end=23  # Older stored overrides cannot change the weekday rule.
     assert blocked_people(db,api,row,[],{})[0]==expected
@@ -313,7 +313,7 @@ def test_blackout_defaults_to_whole_day_and_counts_each_person_once(client,db,pi
     assert row.period=='all_day'
     api=API();zone=ZoneInfo(settings().business_timezone);start=datetime.combine(day,time(5),zone)
     api.events[2]=[{'type':1,'start_time':start.replace(hour=hour).isoformat(),
-                   'end_time':start.replace(hour=hour+1).isoformat()} for hour in (5,17)]
+                   'end_time':start.replace(hour=finish).isoformat()} for hour,finish in ((5,12),(12,23))]
     monkeypatch.setattr('app.time_off.WIW',lambda:api)
     csrf=sign_in(client);partial=data(csrf);partial.pop('full_day')
     partial.update({'from':'12:00','to':'13:00'})
@@ -599,3 +599,25 @@ def test_approval_auth_failure_is_not_deferred(client,db,pilot,monkeypatch):
     response=client.post(f'/time-off/{change.id}/decision',data={'csrf':csrf,'decision':'approve'})
     assert response.status_code==503
     db.refresh(change);assert change.status=='pending'
+
+
+@pytest.mark.parametrize('weekday',[0,4,5,6])
+@pytest.mark.parametrize('hours,counts',[((5,12),False),((12,23),False),((5,22),None),((5,23),True),((0,5),False)])
+def test_regular_availability_counts_only_full_operating_day(db,pilot,weekday,hours,counts):
+    from datetime import date
+    from app.time_off import blocked_people
+    day=date(2027,5,24)+timedelta(days=weekday)
+    row=Blackout(location='North',day=day,period='all_day',maximum=10,explanation='Holiday')
+    api=API();start=datetime.combine(day,time(),ZoneInfo(settings().business_timezone))
+    api.events[1]=[{'type':1,'start_time':start.replace(hour=hours[0]).isoformat(),
+                   'end_time':start.replace(hour=hours[1]).isoformat()}]
+    expected=weekday not in (4,5) if counts is None else counts
+    assert blocked_people(db,api,row,[],{})[0]==({1} if expected else set())
+
+
+def test_partial_approved_time_off_still_counts(db,pilot):
+    from app.time_off import blocked_people
+    row=blackout(db,2,'all_day');api=API()
+    start=datetime.combine(row.day,time(9),ZoneInfo(settings().business_timezone))
+    external=[{'user_id':1,'status':2,'start_time':start.isoformat(),'end_time':(start+timedelta(hours=1)).isoformat()}]
+    assert blocked_people(db,api,row,external,{})[0]=={1}

@@ -157,8 +157,9 @@ def blackout_interval(blackout):
 
 
 def blocked_people(db,api,blackout,external,cache):
-    """Count distinct active primary-stand people with any unavailable overlap."""
+    """Count full-operating-day unavailability plus overlapping approved time off."""
     a,b=blackout_interval(blackout)
+    opening=a.replace(hour=5);closing=a.replace(hour=closing_hour(blackout.day))
     people=list(db.scalars(select(User).where(User.active.is_(True),User.location==blackout.location)))
     ids={p.id for p in people};wid={p.wiw_user_id:p.id for p in people};blocked=set()
     from .availability_preview import preview
@@ -174,10 +175,10 @@ def blocked_people(db,api,blackout,external,cache):
         # Preview windows are percentages of the 18-hour working period.
         available=0
         for win in cache[key]:
-            lo=a.replace(hour=5)+timedelta(seconds=win['top']*648)
+            lo=opening+timedelta(seconds=win['top']*648)
             hi=lo+timedelta(seconds=win['height']*648)
-            available+=max(0,(min(b,hi)-max(a,lo)).total_seconds())
-        if available<(b-a).total_seconds()-0.01: blocked.add(person.id)
+            available+=max(0,(min(closing,hi)-max(opening,lo)).total_seconds())
+        if available<=0.01: blocked.add(person.id)
     for item in external:
         if item['user_id'] not in wid or item.get('user_status',item.get('status'))!=2: continue
         try:
