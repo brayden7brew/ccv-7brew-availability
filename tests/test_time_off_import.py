@@ -130,3 +130,74 @@ def test_imported_approval_timeout_queues_then_updates_original(client,db,ready,
     db.refresh(change);assert change.status=='applied'
     writes=[(method,path) for method,path,_ in api.calls if method!='GET']
     assert writes==[('PUT','/2/requests/901')]
+
+
+@pytest.mark.parametrize('reviewer_wid',[52936913,53073997])
+@pytest.mark.parametrize('failed',[False,True])
+def test_leadership_blackout_override_updates_original(client,db,ready,monkeypatch,reviewer_wid,failed):
+    ready.wiw_user_id=reviewer_wid;db.get(User,1).role='manager';db.commit()
+    api=API();import_requests(db,ready,[901],api,apply=True)
+    change=db.scalar(select(Change))
+    if failed:
+        change.status='approval_failed'
+        db.add(Audit(change_id=change.id,actor_id=ready.id,event='approval_failed',details={
+            'message':'2027-05-29: Whole day · 5 AM–11 PM is full (10 allowed). Memorial Day'}))
+        db.commit()
+    csrf=sign_in(client,'manager@test.local')
+    html=client.get(f'/time-off/{change.id}').text
+    assert 'Approve despite blackout' in html
+    if failed: assert 'Approval blocked by a blackout date.' in html and 'Memorial Day' in html
+    def forbidden(*args,**kwargs): raise AssertionError('Explicit override skips only blackout capacity')
+    monkeypatch.setattr('app.time_off.check_capacity',forbidden)
+    response=client.post(f'/time-off/{change.id}/decision',data={'csrf':csrf,'decision':'approve_override'},follow_redirects=False)
+    assert response.status_code==303
+    db.refresh(change);assert change.status=='queued'
+    assert db.scalar(select(Audit.id).where(Audit.change_id==change.id,Audit.event=='blackout_overridden'))
+    assert process_time_off(sessionmaker(db.bind,expire_on_commit=False),lambda:api)==1
+    db.refresh(change);assert change.status=='applied'
+    assert [(m,p) for m,p,_ in api.calls if m!='GET']==[('PUT','/2/requests/901')]
+    # Double-clicks never repeat the approved write.
+    client.post(f'/time-off/{change.id}/decision',data={'csrf':csrf,'decision':'approve_override'})
+    assert process_time_off(sessionmaker(db.bind),lambda:api)==0
+
+
+@pytest.mark.parametrize('case',['ordinary_employee','other_admin','self','uncertain','other_failure','lost_permission'])
+def test_blackout_override_restrictions(client,db,ready,case):
+    ready.wiw_user_id=53073997;db.get(User,1).role='manager';db.commit()
+    api=API();import_requests(db,ready,[901],api,apply=True);change=db.scalar(select(Change))
+    if case=='ordinary_employee': db.get(User,1).role='employee'
+    if case=='other_admin': ready.wiw_user_id=999
+    if case=='self': change.employee_id=ready.id
+    if case=='uncertain': change.status='needs_reconciliation'
+    if case=='other_failure':
+        change.status='approval_failed'
+        db.add(Audit(change_id=change.id,actor_id=ready.id,event='approval_failed',details={'message':'Network unavailable'}))
+    db.commit();csrf=sign_in(client,'manager@test.local')
+    if case=='lost_permission':
+        client.post(f'/time-off/{change.id}/decision',data={'csrf':csrf,'decision':'approve_override'})
+        ready.wiw_user_id=999;db.commit()
+        assert process_time_off(sessionmaker(db.bind,expire_on_commit=False),lambda:api)==1
+        db.refresh(change);assert change.status=='approval_failed'
+    else:
+        assert 'Approve despite blackout' not in client.get(f'/time-off/{change.id}').text
+        client.post(f'/time-off/{change.id}/decision',data={'csrf':csrf,'decision':'approve_override'})
+        db.refresh(change);assert change.status not in ('queued','applied')
+    assert not any(m!='GET' for m,_,_ in api.calls)
+
+
+
+def test_new_portal_leadership_override_and_missing_failure_details(client,db,ready,monkeypatch):
+    from test_time_off import API as CreateAPI
+    ready.wiw_user_id=53073997;db.get(User,1).role='manager';db.commit()
+    import_requests(db,ready,[901],API(),apply=True);change=db.scalar(select(Change))
+    change.before={};change.event_id=None;change.status='approval_failed';db.commit()
+    csrf=sign_in(client,'manager@test.local')
+    response=client.get(f'/time-off/{change.id}')
+    assert response.status_code==200 and 'Approve despite blackout' not in response.text
+    change.status='pending';db.commit()
+    def forbidden(*args,**kwargs): raise AssertionError('Blackout override must skip capacity')
+    monkeypatch.setattr('app.time_off.check_capacity',forbidden)
+    assert client.post(f'/time-off/{change.id}/decision',data={'csrf':csrf,'decision':'approve_override'},follow_redirects=False).status_code==303
+    api=CreateAPI()
+    assert process_time_off(sessionmaker(db.bind,expire_on_commit=False),lambda:api)==1
+    db.refresh(change);assert change.status=='applied' and len(api.writes)==1

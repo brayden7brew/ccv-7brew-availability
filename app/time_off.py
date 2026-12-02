@@ -1,5 +1,6 @@
 """Stand-scoped time off with durable approval reservations and blackout checks."""
 from datetime import date, datetime, time, timedelta
+import re
 from zoneinfo import ZoneInfo
 from time import monotonic
 from concurrent.futures import ThreadPoolExecutor
@@ -74,6 +75,40 @@ def can_review(db,user,change,locations=None):
 def can_view(db,user,change,locations=None):
     return bool(user.active and (user.id==change.employee_id or user.role=='admin'
                 or can_review(db,user,change,locations)))
+
+
+class BlackoutFull(HTTPException):
+    pass
+
+
+def can_override_blackout(db,user,change):
+    return bool(is_leadership_reviewer(user) and user.id!=change.employee_id
+                and requires_brenda(db.get(User,change.employee_id)))
+
+
+def blackout_failure(db,change):
+    if change.status!='approval_failed': return None
+    failure=db.scalar(select(Audit).where(Audit.change_id==change.id,Audit.event=='approval_failed')
+                      .order_by(Audit.id.desc()).limit(1))
+    details=(failure.details or {}) if failure else {}
+    message=details.get('message','')
+    # Recognize the earlier saved capacity error as well as new structured errors.
+    if isinstance(message,str) and (details.get('reason')=='blackout_full' or
+        re.fullmatch(r'\d{4}-\d{2}-\d{2}: (?:Whole day|Morning|Afternoon|Evening) · [^\n]+ is full \(\d+ allowed\)\. [\s\S]*',message)):
+        return message
+    return None
+
+
+def can_retry_blackout(db,change):
+    return bool(blackout_failure(db,change) and not db.scalar(select(Audit.id).where(
+        Audit.change_id==change.id,Audit.event.in_(['operation_started','write_uncertain']))))
+
+
+def blackout_override_active(db,user,change):
+    if not change.before.get('blackout_override'): return False
+    if not can_override_blackout(db,user,change):
+        raise HTTPException(403,'Blackout override permission changed before processing.')
+    return True
 
 
 def interval(proposed):
@@ -203,7 +238,7 @@ def check_capacity(db,api,user,proposed,exclude=None):
     blocked=[r for r in rows if r['full']]
     if blocked:
         r=blocked[0]
-        raise HTTPException(409,f"{r['day']}: {r['period']} is full ({r['maximum']} allowed). {r['explanation']}")
+        raise BlackoutFull(409,f"{r['day']}: {r['period']} is full ({r['maximum']} allowed). {r['explanation']}")
     return rows
 
 
@@ -286,7 +321,9 @@ def detail(request:Request,change_id:int,db=Depends(get_db)):
         raise HTTPException(404,'Request not found.')
     history=db.scalars(select(Audit).where(Audit.change_id==change.id).order_by(Audit.id)).all() if user.role=='admin' else []
     return page(request,'time_off_detail.html',user=user,change=change,employee=db.get(User,change.employee_id),
-                review=can_review(db,user,change),history=history)
+                review=can_review(db,user,change),history=history,blackout_error=blackout_failure(db,change),
+                blackout_override=can_override_blackout(db,user,change) and
+                    (change.status=='pending' or can_retry_blackout(db,change)))
 
 
 @router.post('/time-off/{change_id:int}/decision')
@@ -301,12 +338,16 @@ def decision_checked(request,change_id,db,form):
     change=db.scalar(select(Change).where(Change.id==change_id).with_for_update())
     if not enabled(db,user) or not change or change.action!='time_off' or not can_review(db,user,change):
         raise HTTPException(403,'You cannot decide this request.')
-    if change.status!='pending': return RedirectResponse('/time-off',303)
+    override=form.get('decision')=='approve_override'
+    if override and not can_override_blackout(db,user,change):
+        raise HTTPException(403,'You cannot override blackouts for this request.')
+    if change.status!='pending' and not (override and can_retry_blackout(db,change)):
+        return RedirectResponse('/time-off',303)
     person=db.get(User,change.employee_id)
     if not person.active or person.location!=change.location or person.wiw_user_id!=change.wiw_user_id:
         raise HTTPException(409,'Employee access or primary stand changed.')
     action=form.get('decision');note=str(form.get('note','')).strip()
-    if action not in ('approve','reject') or len(note)>2000: raise HTTPException(422,'Choose approve or decline.')
+    if action not in ('approve','reject','approve_override') or len(note)>2000: raise HTTPException(422,'Choose approve or decline.')
     change.manager_id=user.id;change.manager_note=note
     from .time_off_import import imported
     if action=='reject' and imported(change):
@@ -317,8 +358,11 @@ def decision_checked(request,change_id,db,form):
         change.status='rejected';audit(db,change,user,'rejected',{'note':note})
     else:
         if interval(change.proposed)[0].date()<=local_today(): raise HTTPException(409,'The requested date has passed.')
+        if override:
+            change.before={**change.before,'blackout_override':True}
+            audit(db,change,user,'blackout_overridden',{'previous_block':blackout_failure(db,change),'note':note})
         try:
-            check_capacity(db,interactive_api(),person,change.proposed)
+            if not override: check_capacity(db,interactive_api(),person,change.proposed)
         except WIWError as exc:
             if exc.reason!='timeout': raise
             # Only reads have occurred. The worker repeats this check before any
@@ -448,7 +492,8 @@ def process_time_off(factory=SessionLocal,api_factory=WIW):
             if imported(change):
                 process_imported(db,actor,change,api)
                 return 1
-            check_capacity(db,api,person,change.proposed,exclude=change.id)
+            if not blackout_override_active(db,actor,change):
+                check_capacity(db,api,person,change.proposed,exclude=change.id)
             a,b=interval(change.proposed)
             if a.date()<=local_today(): raise HTTPException(409,'The requested date has passed.')
             if change.dry_run:
@@ -473,6 +518,6 @@ def process_time_off(factory=SessionLocal,api_factory=WIW):
             uncertain=change.status=='applying'
             change.status='needs_reconciliation' if uncertain else 'approval_failed'
             message=str(exc.detail) if isinstance(exc,HTTPException) else str(exc) if isinstance(exc,WIWError) else 'Time off could not be verified. Administrator review is required.'
-            audit(db,change,actor,'write_uncertain' if uncertain else 'approval_failed',{'message':message})
+            audit(db,change,actor,'write_uncertain' if uncertain else 'approval_failed',{'message':message,**({'reason':'blackout_full'} if isinstance(exc,BlackoutFull) else {})})
             db.commit()
         return 1

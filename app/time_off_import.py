@@ -95,7 +95,7 @@ def import_requests(db, actor, ids, api, apply=False):
 
 def process_imported(db, actor, change, api):
     """Update only the original pending request; never retry an uncertain write."""
-    from .time_off import check_capacity, interval
+    from .time_off import check_capacity, interval, blackout_override_active
     from .weekly import local_today
     target=change.before.get('wiw_decision',2)
     if target not in (2,4): raise WIWError('Invalid imported request decision.')
@@ -107,7 +107,8 @@ def process_imported(db, actor, change, api):
         raise WIWError('The original WIW request changed. Review it before deciding.')
     if target==2:
         if interval(change.proposed)[0].date()<=local_today(): raise WIWError('The requested date has passed.')
-        check_capacity(db,api,db.get(User,change.employee_id),change.proposed,exclude=change.id)
+        if not blackout_override_active(db,actor,change):
+            check_capacity(db,api,db.get(User,change.employee_id),change.proposed,exclude=change.id)
     if settings().dry_run or settings().wiw_mode!='live': raise WIWError('Live mode is required.')
     change.status='applying'
     audit(db,change,actor,'operation_started',{'action':'update_time_off','wiw_id':change.event_id,'status':target})
