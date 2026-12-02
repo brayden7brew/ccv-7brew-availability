@@ -188,8 +188,8 @@ def test_postgres_concurrent_decision(client, db, monkeypatch):
     barrier, mutex = Barrier(2), Lock()
     class Counted(Fake):
         def weekly_operation(self,change,operation):
-            with mutex: self.writes += 1
-            return {'availabilityevent': {'id':999+self.writes,'user_id':1,'account_id':10,**operation['payload']}}
+            with mutex:
+                return super().weekly_operation(change, operation)
     provider=Counted()
     def worker():
         with Session(db.bind,expire_on_commit=False) as session:
