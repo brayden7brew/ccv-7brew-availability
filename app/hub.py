@@ -132,7 +132,8 @@ async def employee_view(request: Request, db=Depends(get_db)):
     if form.get('mode') == 'exit':
         request.session.pop('employee_view', None)
         return RedirectResponse('/', 303)
-    if actor.role != 'admin':
-        raise HTTPException(403, 'Administrator access is required.')
+    from .security import can_employee_preview
+    if not can_employee_preview(actor):
+        raise HTTPException(403, 'Employee preview access is not enabled for your account.')
     request.session['employee_view'] = True
     return RedirectResponse('/', 303)

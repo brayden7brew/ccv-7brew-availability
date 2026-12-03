@@ -46,3 +46,40 @@ def test_preview_rechecks_role_and_cannot_preserve_admin_access(client,db):
     response=client.get('/')
     assert 'Exit employee view' not in response.text
     assert client.get('/admin').status_code==403
+
+
+
+def test_brenda_can_preview_without_admin_access(client,db):
+    from app.time_off_policy import BRENDA_WIW_ID
+    submit(client);other_request=db.scalar(select(Change.id))
+    brenda=db.get(User,2);brenda.wiw_user_id=BRENDA_WIW_ID;brenda.time_off_access=True
+    db.add(TimeOffSettings(id=1,enabled=True,everyone=False));db.commit()
+    csrf=sign_in(client,'manager@test.local')
+    html=client.get('/').text
+    assert 'Employee view</button>' in html and 'href="/admin"' not in html
+    assert client.get('/admin').status_code==403
+    response=client.post('/employee-view',data={'csrf':csrf})
+    assert response.status_code==200 and 'Exit employee view' in response.text
+    assert client.get(f'/requests/{other_request}').status_code==404
+    assert 'Availability &amp; Time off' in client.get('/requests').text
+    assert client.get('/time-off').status_code==200
+    for path in ('/requests','/time-off',f'/requests/{other_request}/decision'):
+        assert client.post(path,data={'csrf':csrf,'decision':'approve'}).status_code==403
+    assert client.get('/admin').status_code==403
+    assert client.post('/employee-view',data={'csrf':csrf,'mode':'exit'}).status_code==200
+    assert client.get(f'/requests/{other_request}').status_code==200
+    db.refresh(brenda);assert brenda.role=='manager'
+    assert client.get('/admin').status_code==403
+
+
+def test_other_manager_cannot_preview_and_brenda_access_is_rechecked(client,db):
+    from app.time_off_policy import BRENDA_WIW_ID
+    csrf=sign_in(client,'manager@test.local')
+    assert 'Employee view</button>' not in client.get('/').text
+    assert client.post('/employee-view',data={'csrf':csrf}).status_code==403
+    person=db.get(User,2);person.wiw_user_id=BRENDA_WIW_ID;db.commit()
+    assert client.post('/employee-view',data={}).status_code==403
+    client.post('/employee-view',data={'csrf':csrf})
+    person.role='employee';db.commit()
+    assert 'Exit employee view' not in client.get('/').text
+    assert client.post('/employee-view',data={'csrf':csrf}).status_code==403

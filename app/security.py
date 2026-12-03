@@ -21,6 +21,11 @@ def verify(password, encoded):
     except (VerificationError, InvalidHashError):
         return False
 
+def can_employee_preview(user):
+    from .time_off_policy import is_brenda
+    return bool(user and user.active and (user.role=='admin' or is_brenda(user)))
+
+
 def current_user(request, db):
     token = request.session.get('sid', '')
     session = db.get(LoginSession, digest(token)) if token else None
@@ -30,7 +35,7 @@ def current_user(request, db):
     if not user or not user.active:
         raise HTTPException(401, 'Account disabled.')
     preview = request.session.get('employee_view', False)
-    if preview and user.role != 'admin':
+    if preview and not can_employee_preview(user):
         request.session.pop('employee_view', None)
         preview = False
     if preview and request.url.path != '/employee-view':

@@ -72,9 +72,11 @@ def page(request, name, status_code=200, **context):
     request.session.setdefault('csrf', secrets.token_urlsafe(32))
     from .time_off_policy import requires_brenda
     user=context.get('user')
+    from .security import can_employee_preview
     separate_availability=bool(user and requires_brenda(user) and not request.session.get('employee_view'))
     return templates.TemplateResponse(request=request, name=name, status_code=status_code, context={
-        'csrf': request.session['csrf'], 'cfg': cfg, 'separate_availability':separate_availability, **context})
+        'csrf': request.session['csrf'], 'cfg': cfg, 'separate_availability':separate_availability,
+        'can_employee_preview':can_employee_preview(user) and not request.session.get('employee_view'), **context})
 
 @app.exception_handler(HTTPException)
 async def http_error(request, exc):
