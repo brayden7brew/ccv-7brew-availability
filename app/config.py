@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     wiw_account_id: int = 0
     business_timezone: str = 'America/New_York'
     # Read-only shift monitoring is opt-in; sending has a separate activation gate.
+    portal_health_enabled: bool = False
     shift_watch_enabled: bool = False
     shift_watch_send_enabled: bool = False
     shift_watch_future_days: int = Field(default=365, ge=1, le=730)

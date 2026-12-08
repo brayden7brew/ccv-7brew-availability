@@ -84,7 +84,10 @@ def main():
     if not settings().email_enabled:
         print('Email sending is disabled; approvals and employee updates remain active.', flush=True)
     from .shift_watch import start_thread
-    if not args.once: start_thread()
+    if not args.once:
+        start_thread()
+        from .portal_health import start_thread as start_health_thread
+        start_health_thread()
     while True:
         from .approval_worker import process_approval
         from .webhooks import process_webhooks

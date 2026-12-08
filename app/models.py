@@ -219,3 +219,20 @@ class EmailLoginCode(Base):
     credential_version: Mapped[str] = mapped_column(String(64))
     expires: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     attempts: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class PortalHealthState(Base):
+    __tablename__ = 'portal_health_state'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    next_check: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    notified: Mapped[list] = mapped_column(JSON, default=list)
+
+
+class PortalHealthRun(Base):
+    __tablename__ = 'portal_health_runs'
+    id: Mapped[int] = mapped_column(primary_key=True)
+    created: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    issues: Mapped[list] = mapped_column(JSON, default=list)
+    repairs: Mapped[list] = mapped_column(JSON, default=list)
+    delivery: Mapped[str] = mapped_column(String(30), default='not_needed')
+    last_error: Mapped[str] = mapped_column(String(120), default='')
