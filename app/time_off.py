@@ -87,6 +87,8 @@ def can_override_blackout(db,user,change):
 
 
 def blackout_failure(db,change):
+    if change.status=='submission_blocked':
+        return change.before.get('submission_message')
     if change.status!='approval_failed': return None
     failure=db.scalar(select(Audit).where(Audit.change_id==change.id,Audit.event=='approval_failed')
                       .order_by(Audit.id.desc()).limit(1))
@@ -284,7 +286,7 @@ def index(request:Request,db=Depends(get_db)):
     return page(request,'time_off.html',user=user,rows=rows,names=names,blackouts=blackouts,
         brenda_view=is_brenda(user),manager_rows=manager_rows,employee_rows=employee_rows,
         can_manage_all_blackouts=can_manage_all_blackouts(db,user),personal_access=personal_access,locations=locations,manage_locations=manage_locations,periods=PERIODS,blackout_label=blackout_label,blackout_counts=blackout_counts,earliest=local_today()+timedelta(days=14),
-        processing=any(c.status in ('queued','preparing','applying','withdrawal_queued') for c in rows))
+        processing=any(c.status in ('submission_check','queued','preparing','applying','withdrawal_queued') for c in rows))
 
 
 @router.post('/time-off')
@@ -296,19 +298,28 @@ async def submit(request:Request,db=Depends(get_db)):
 def submit_checked(request,db,form):
     user=actor_for(request,db);csrf(request,form.get('csrf'))
     proposed,reason=parse_form(form)
-    feature(db,True) # Serialize submissions/approvals/blackout edits across stands.
+    # Only lock this employee for duplicate prevention. A running approval may
+    # hold the settings lock during WIW reads; submission must not wait for it.
     db.refresh(user)
     if not enabled(db,user): raise HTTPException(403,'Time off is not enabled.')
     user=db.scalar(select(User).where(User.id==user.id).with_for_update())
     a,b=interval(proposed)
     for other in db.scalars(select(Change).where(Change.employee_id==user.id,Change.action=='time_off',
-                            Change.status.in_(('pending','withdrawal_queued')+RESERVED))):
+                            Change.status.in_(('pending','submission_check','withdrawal_queued')+RESERVED))):
         if overlaps(a,b,*interval(other.proposed)): raise HTTPException(409,'You already have a request covering these hours.')
-    check_capacity(db,interactive_api(),user,proposed)
+    # Submission must never wait for WIW. Zero-cap dates can be rejected locally;
+    # other blackout checks are durable work completed before manager review.
+    blackouts=list(db.scalars(select(Blackout).where(Blackout.location==user.location,
+        Blackout.day>=a.date(),Blackout.day<=b.date())))
+    blackouts=[row for row in blackouts if overlaps(a,b,*blackout_interval(row))]
+    for row in blackouts:
+        if row.maximum<=0:
+            raise BlackoutFull(409,f"{row.day}: {blackout_label(row)} is full (0 allowed). {row.explanation}")
     change=Change(employee_id=user.id,location=user.location,secondary_location=user.secondary_location,
         wiw_user_id=user.wiw_user_id,action='time_off',proposed=proposed,before={},
+        status='submission_check' if blackouts else 'pending',
         read_start=proposed['start'],read_end=proposed['end'],employee_note=reason)
-    db.add(change);db.flush();audit(db,change,user,'submitted',{})
+    db.add(change);db.flush();audit(db,change,user,'submission_saved' if blackouts else 'submitted',{})
     db.commit();return RedirectResponse('/time-off',303)
 
 

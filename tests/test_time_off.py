@@ -100,7 +100,13 @@ def test_blackout_blocks_submission_and_counts_normal_availability(client,db,pil
     monkeypatch.setattr('app.time_off.WIW',lambda:api)
     csrf=sign_in(client)
     response=client.post('/time-off',data=data(csrf))
-    assert response.status_code==409 and 'Holiday staffing' in response.text
+    assert response.status_code==200
+    from app.time_off_submission import process_submission
+    process_submission(sessionmaker(db.bind,expire_on_commit=False),lambda:api)
+    db.expire_all()
+    saved=db.scalar(select(Change).where(Change.action=='time_off'))
+    assert saved.status=='submission_blocked'
+    assert 'Holiday staffing' in client.get(f'/time-off/{saved.id}').text
     payload=data(csrf);payload.pop('full_day');payload.update({'from':'12:00','to':'17:00'})
     assert client.post('/time-off',data=payload).status_code==200
     employee_page=client.get(f'/time-off?check_date={row.day}').text
@@ -317,7 +323,11 @@ def test_blackout_defaults_to_whole_day_and_counts_each_person_once(client,db,pi
     monkeypatch.setattr('app.time_off.WIW',lambda:api)
     csrf=sign_in(client);partial=data(csrf);partial.pop('full_day')
     partial.update({'from':'12:00','to':'13:00'})
-    assert client.post('/time-off',data=partial).status_code==409
+    assert client.post('/time-off',data=partial).status_code==200
+    from app.time_off_submission import process_submission
+    process_submission(sessionmaker(db.bind,expire_on_commit=False),lambda:api)
+    db.expire_all()
+    assert db.scalar(select(Change).where(Change.action=='time_off')).status=='submission_blocked'
     coverage=capacity(db,api,db.get(User,1),{'start':start.isoformat(),'end':start.replace(hour=22).isoformat()})
     assert coverage[0]['count']==1
 
@@ -553,15 +563,31 @@ def test_slow_time_off_check_does_not_block_event_loop(monkeypatch,route,helper)
     asyncio.run(exercise())
 
 
-def test_capacity_timeout_saves_no_request(client,db,pilot,monkeypatch):
+def test_capacity_timeout_preserves_request_and_retries(client,db,pilot,monkeypatch):
+    from app.time_off_submission import process_submission
+    blackout(db,10)
     def unavailable(*args,**kwargs):
         raise WIWError('Checking blackout availability took too long.',reason='timeout')
+    original=__import__('app.time_off',fromlist=['check_capacity']).check_capacity
     monkeypatch.setattr('app.time_off.check_capacity',unavailable)
     token=sign_in(client)
-    response=client.post('/time-off',data=data(token))
-    assert response.status_code==503
-    assert 'took too long' in response.text
-    assert db.scalar(select(Change).where(Change.action=='time_off')) is None
+    response=client.post('/time-off',data=data(token),follow_redirects=False)
+    assert response.status_code==303
+    saved=db.scalar(select(Change).where(Change.action=='time_off'))
+    assert saved.status=='submission_check'
+    assert saved.employee_note=='Appointment'
+    assert client.post('/time-off',data=data(token)).status_code==409
+    db.rollback()
+    factory=sessionmaker(db.bind,expire_on_commit=False)
+    assert process_submission(factory,API)==1
+    db.refresh(saved);assert saved.status=='submission_check'
+    assert process_submission(factory,API)==0  # Backoff, not a busy retry loop.
+    saved.before={**saved.before,'submission_next_check':0};db.commit()
+    monkeypatch.setattr('app.time_off.check_capacity',original)
+    assert process_submission(factory,API)==1
+    db.refresh(saved);assert saved.status=='pending'
+    assert process_submission(factory,API)==0
+    assert len(db.scalars(select(Audit).where(Audit.change_id==saved.id,Audit.event=='submitted')).all())==1
 
 
 @pytest.mark.parametrize('worker_result',['ok','full','timeout'])

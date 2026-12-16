@@ -19,7 +19,7 @@ def withdraw(request,db,user,change_id,form,*,time_off=False):
     destination='/time-off' if time_off else '/requests'
     if change.status in ('withdrawn','withdrawal_queued'):
         return RedirectResponse(destination,303)
-    if change.status!='pending':
+    if change.status!='pending' and not (time_off and change.status in ('submission_check','submission_blocked','submission_failed')):
         raise HTTPException(409,'Only pending requests can be deleted. This request has already been processed.')
     from .time_off_import import imported
     if time_off and imported(change):

@@ -93,6 +93,8 @@ def main():
         from .webhooks import process_webhooks
         process_webhooks()
         process_approval()
+        from .time_off_submission import process_submission
+        process_submission()
         from .time_off import process_time_off
         process_time_off()
         process_batch()

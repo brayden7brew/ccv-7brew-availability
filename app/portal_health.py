@@ -41,13 +41,16 @@ def collect(db, at, health_probe=probe):
     error = health_probe()
     if error: issue('portal-unreachable', error)
     for c, person in db.execute(select(Change, User).join(User, User.id == Change.employee_id).where(
-            User.active.is_(True), Change.status.in_(['conflict', 'approval_failed', 'needs_reconciliation',
+            User.active.is_(True), Change.status.in_(['submission_check', 'submission_failed', 'conflict', 'approval_failed', 'needs_reconciliation',
                 'queued', 'withdrawal_queued', 'preparing', 'applying']))):
         latest = db.scalar(select(func.max(Audit.created)).where(Audit.change_id == c.id)) or c.created
+        if c.status=='submission_check' and utc(at)-utc(c.created)<timedelta(hours=1): continue
         if c.status in ('queued', 'withdrawal_queued', 'preparing', 'applying') and utc(at)-utc(latest) < timedelta(hours=1):
             continue
         path = 'time-off' if c.action == 'time_off' else 'requests'
-        label = {'conflict': 'The schedule changed after this request was submitted.',
+        label = {'submission_check': 'Blackout checks have not finished; the request is saved and will retry.',
+                 'submission_failed': 'Submission needs review because employee access, mapping, or dates changed.',
+                 'conflict': 'The schedule changed after this request was submitted.',
                  'approval_failed': 'Approval could not finish.',
                  'needs_reconciliation': 'A change may have reached When I Work; review before retrying.'}.get(
                      c.status, 'Processing has not progressed for at least one hour.')
