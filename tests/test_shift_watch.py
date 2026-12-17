@@ -99,6 +99,15 @@ def test_new_shift_created_published_then_edited_between_checks():
     assert len(alerts)==1
 
 
+def test_deleted_shift_without_details_reports_available_history():
+    history=[event('created',hours=-4,user='Unknown Person'),event('published',hours=-3),event('deleted')]
+    _, alerts=watch.collect(FakeSource({},history,[7]),
+        {'shifts':{},'checked_at':(T-timedelta(hours=6)).isoformat()},T)
+    assert len(alerts)==1
+    assert 'details are unavailable' in alerts[0][2]
+    assert 'identity or role is uncertain' in alerts[0][2]
+
+
 @pytest.mark.parametrize('kind',[1,2])
 @pytest.mark.parametrize('status',[0,3,4])
 def test_drop_swap_at_creation_even_completed_or_canceled(kind,status):
@@ -205,7 +214,7 @@ def test_missing_history_and_malformed_or_incomplete_reads():
     source=watch.Source(API())
     assert source.history(7)==[] and source.missing_history==[7]
     with pytest.raises(watch.WatchError): watch.shift_record(shift(account_id=99),10)
-    with pytest.raises(watch.WatchError): watch.resolve_user('Unknown',USERS)
+    assert watch.resolve_user('Unknown',USERS)==-2
     with pytest.raises(watch.WatchError):
         watch.collect(FakeSource({'7':shift(updated_at=(T+timedelta(seconds=1)).isoformat())}),previous(),T)
 
@@ -264,6 +273,13 @@ def test_new_open_shift_is_quiet():
     assert alerts==[]
 
 
-def test_unknown_assignee_still_blocks_scan():
-    with pytest.raises(watch.WatchError, match='history_assignee_needs_review'):
-        watch.resolve_user('Unknown Person',USERS)
+def test_unknown_assignee_is_conservatively_monitored():
+    assert watch.qualify(watch.resolve_user('Unknown Person', USERS), USERS, 123)
+
+
+def test_duplicate_names_only_resolve_when_all_are_unmonitored_employees():
+    users={'1': {'id': 1, 'name': 'Same Name', 'role': 3},
+           '2': {'id': 2, 'name': 'Same Name', 'role': 3}}
+    assert watch.resolve_user('Same Name', users) == -1
+    users['2']['role'] = 5
+    assert watch.qualify(watch.resolve_user('Same Name', users), users, 123)

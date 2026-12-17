@@ -167,16 +167,21 @@ class Source:
 
 
 def qualify(user_id,users,jason):
+    # An unresolved historical assignee could have been a supervisor.
+    if user_id == -2: return True
     user=users.get(str(user_id))
     return bool(user and (user['role'] in ROLES or user_id==jason))
 
 
 def resolve_user(label,users):
     if not label: return 0
-    matches=[u['id'] for u in users.values() if u['name'].casefold()==str(label).casefold()]
+    matching=[u for u in users.values() if u['name'].casefold()==str(label).casefold()]
+    matches=[u['id'] for u in matching]
     # WIW represents an unassigned shift with this label in assignment history.
     if not matches and str(label).casefold()=='open shift': return 0
-    if len(matches)!=1: raise WatchError('history_assignee_needs_review')
+    # Duplicate employee names need no identity guess when neither can qualify.
+    if len(matching)>1 and all(u['role']==3 and u['name'].casefold()!='jason deschon' for u in matching): return -1
+    if len(matches)!=1: return -2
     return matches[0]
 
 
@@ -228,6 +233,13 @@ def summary(ident,before,after,changes,users):
     return '\n'.join(lines)
 
 
+def uncertainty_notice(history, users):
+    if any(e['type'] in ('created','reassigned','taken','accepted','released') and
+           'user' in e['attributes'] and resolve_user(e['attributes']['user'],users)==-2 for e in history):
+        return '\nAssignee identity or role is uncertain; review this alert in When I Work.'
+    return ''
+
+
 def collect(source,previous,at):
     users,jason=source.roster()
     start=at-timedelta(days=89);end=at+timedelta(days=settings().shift_watch_future_days)
@@ -259,8 +271,12 @@ def collect(source,previous,at):
             is_delete=before and not after and int(ident) in deleted
             if changes or (eligible and (different or is_delete)):
                 detail_before=before or getattr(source,'history_records',{}).get(ident)
-                if not (detail_before or after): raise WatchError('deleted_shift_details_missing')
-                body=summary(ident,detail_before,after,changes,users)
+                if detail_before or after:
+                    body=summary(ident,detail_before,after,changes,users)+uncertainty_notice(history,users)
+                else:
+                    body=(f'Shift ID: {ident}\nShift details are unavailable from When I Work; review history.\n'+
+                          '\n'.join(f'{e["type"]}: {e["attributes"].get("actor") or "Actor not supplied"} at {e["attributes"]["at"]}' for e in changes)+
+                          uncertainty_notice(history,users))
                 alerts.append((digest(['shift',ident,before,after,changes]),'WIW published supervisor shift changed',body))
         for swap in swaps.values():
             if swap['type'] not in (1,2) or not since<api_time(swap['created_at'])<=at: continue
@@ -285,7 +301,7 @@ def collect(source,previous,at):
                 if not (current or before): raise WatchError('swap_shift_details_missing')
                 kind='Swap' if swap['type']==1 else 'Drop'
                 creator=users.get(str(swap.get('creator_id')),{}).get('name','Actor not supplied')
-                body=f'{kind} requested for a published supervisor shift.\nRequest ID: {swap["id"]}\nRequested by: {creator}\n'+summary(ident,before,current,[],users)
+                body=f'{kind} requested for a published supervisor shift.\nRequest ID: {swap["id"]}\nRequested by: {creator}\n'+summary(ident,before,current,[],users)+uncertainty_notice(history,users)
                 alerts.append((digest(['swap',swap['id'],target]),f'WIW supervisor shift {kind.lower()} requested',body))
     return {'shifts':shifts,'deleted':sorted(deleted),'checked_at':at.isoformat(),
             'missing_history':getattr(source,'missing_history',[])},alerts
