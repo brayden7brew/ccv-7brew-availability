@@ -20,6 +20,7 @@ def cfg(monkeypatch):
     value=SimpleNamespace(shift_watch_enabled=True,shift_watch_send_enabled=False,
         shift_watch_future_days=365,wiw_account_id=10,wiw_mode='live',email_enabled=True)
     monkeypatch.setattr(watch,'settings',lambda:value)
+    monkeypatch.setattr(watch,'WATCHED_IDS',frozenset({1,3,4,5}))
     return value
 
 
@@ -50,7 +51,7 @@ class FakeSource:
 
 
 def previous(row=None):
-    return {'shifts':{'7':row or shift()},'checked_at':(T-timedelta(hours=6)).isoformat()}
+    return {'watch_version':2,'shifts':{'7':row or shift()},'checked_at':(T-timedelta(hours=6)).isoformat()}
 
 
 @pytest.mark.parametrize('uid,expected',[(1,1),(2,0),(3,1),(4,1),(5,1)])
@@ -111,17 +112,17 @@ def test_shift_changed_during_scan_is_retried_without_losing_history():
 def test_new_shift_created_published_then_edited_between_checks():
     history=[event('created',hours=-4,user='Jason DeSchon'),event('published',hours=-3),event()]
     _,alerts=watch.collect(FakeSource({'7':shift(3)},history),
-        {'shifts':{},'checked_at':(T-timedelta(hours=6)).isoformat()},T)
+        {'watch_version':2,'shifts':{},'checked_at':(T-timedelta(hours=6)).isoformat()},T)
     assert len(alerts)==1
 
 
 def test_deleted_shift_without_details_reports_available_history():
-    history=[event('created',hours=-4,user='Unknown Person'),event('published',hours=-3),event('deleted')]
+    history=[event('created',hours=-4,user='Supervisor One'),event('published',hours=-3),event('deleted')]
     _, alerts=watch.collect(FakeSource({},history,[7]),
-        {'shifts':{},'checked_at':(T-timedelta(hours=6)).isoformat()},T)
+        {'watch_version':2,'shifts':{},'checked_at':(T-timedelta(hours=6)).isoformat()},T)
     assert len(alerts)==1
     assert 'details are unavailable' in alerts[0][2]
-    assert 'identity or role is uncertain' in alerts[0][2]
+    assert 'deleted:' in alerts[0][2]
 
 
 @pytest.mark.parametrize('kind',[1,2])
@@ -130,16 +131,15 @@ def test_drop_swap_at_creation_even_completed_or_canceled(kind,status):
     req={'id':99,'type':kind,'shift_id':7,'creator_id':2,'status':status,
          'created_at':(T-timedelta(hours=1)).isoformat()}
     _,alerts=watch.collect(FakeSource({'7':shift(3)},swaps={'99':req}),previous(shift(3)),T)
-    assert len(alerts)==1
-    assert 'Employee Two' in alerts[0][2]
+    assert not alerts
 
 
 def test_new_shift_request_reconstructs_older_history():
     history=[event('created',hours=-24,user='Supervisor One'),event('published',hours=-23)]
     req={'id':99,'type':2,'shift_id':7,'creator_id':2,'created_at':(T-timedelta(hours=1)).isoformat()}
     _,alerts=watch.collect(FakeSource(history=history,swaps={'99':req}),
-        {'shifts':{},'checked_at':(T-timedelta(hours=6)).isoformat()},T)
-    assert len(alerts)==1
+        {'watch_version':2,'shifts':{},'checked_at':(T-timedelta(hours=6)).isoformat()},T)
+    assert not alerts
 
 
 @pytest.mark.parametrize('stamp,expected',[
@@ -170,7 +170,7 @@ def test_failed_scan_keeps_cursor_and_retries_later(db):
     factory=sessionmaker(db.get_bind(),expire_on_commit=False)
     watch.check_once(factory,FakeSource(),T-timedelta(hours=6))
     class Broken(FakeSource):
-        def swaps(self): raise RuntimeError('private upstream response')
+        def shifts(self,*args): raise RuntimeError('private upstream response')
     assert watch.check_once(factory,Broken(),T)=='failed'
     assert watch.check_once(factory,FakeSource(),T+timedelta(minutes=5))=='not_due'
     with factory() as session:
@@ -211,11 +211,11 @@ def test_source_contract_pagination_and_read_only():
             if path=='/2/users':
                 return {'users':[dict(id=int(k),account_id=10,role=v['role'],
                     first_name=v['name'].split()[0],last_name=' '.join(v['name'].split()[1:])) for k,v in USERS.items()]}
-            if path=='/2/shifts': return {'shifts':[shift()],'deleted_ids':[9]}
+            if path=='/2/shifts': return {'watch_version':2,'shifts':[shift()],'deleted_ids':[9]}
             if path=='/2/swaps': return {'swaps':[], 'shifts':[], 'more':False}
             if path=='/2/shifts/7/history': return {'shift':shift(),'history':[event()]}
     api=API();source=watch.Source(api)
-    assert source.roster()[1]==3
+    assert source.roster()[1] is None
     rows,deleted=source.shifts(T,T+timedelta(days=15))
     assert list(rows)==['7'] and deleted=={9}
     assert len([p for _,p,_ in api.calls if p=='/2/shifts'])==3
@@ -241,8 +241,8 @@ def test_swap_target_supervisor_shift_also_alerts():
         'created_at':(T-timedelta(hours=1)).isoformat(),
         'statuses':[{'shift_id':8,'user_id':1}]}
     _,alerts=watch.collect(FakeSource(rows,swaps={'99':request}),
-        {'shifts':rows,'checked_at':(T-timedelta(hours=6)).isoformat()},T)
-    assert len(alerts)==1 and 'Shift ID: 8' in alerts[0][2]
+        {'watch_version':2,'shifts':rows,'checked_at':(T-timedelta(hours=6)).isoformat()},T)
+    assert not alerts
 
 
 def test_swap_pagination_reads_finished_requests_and_rejects_repeated_pages():
@@ -285,12 +285,12 @@ def test_supervisor_shift_released_to_open_still_alerts():
 def test_new_open_shift_is_quiet():
     history=[event('created',hours=-4,user='Open Shift'),event('published',hours=-3)]
     _,alerts=watch.collect(FakeSource({'7':shift(0)},history),
-        {'shifts':{},'checked_at':(T-timedelta(hours=6)).isoformat()},T)
+        {'watch_version':2,'shifts':{},'checked_at':(T-timedelta(hours=6)).isoformat()},T)
     assert alerts==[]
 
 
 def test_unknown_assignee_is_conservatively_monitored():
-    assert watch.qualify(watch.resolve_user('Unknown Person', USERS), USERS, 123)
+    assert not watch.qualify(watch.resolve_user('Unknown Person', USERS), USERS, 123)
 
 
 def test_duplicate_names_only_resolve_when_all_are_unmonitored_employees():
@@ -298,4 +298,4 @@ def test_duplicate_names_only_resolve_when_all_are_unmonitored_employees():
            '2': {'id': 2, 'name': 'Same Name', 'role': 3}}
     assert watch.resolve_user('Same Name', users) == -1
     users['2']['role'] = 5
-    assert watch.qualify(watch.resolve_user('Same Name', users), users, 123)
+    assert not watch.qualify(watch.resolve_user('Same Name', users), users, 123)

@@ -22,6 +22,7 @@ from .models import ShiftWatchState, ShiftWatchAlert, now
 from .wiw import WIW, WIWError
 
 RECIPIENTS=('brayden@rva7brew.com','brenda@rva7brew.com')
+WATCHED_IDS=frozenset({53152284,53152214,53152449,53152353,53152258,53669868,53152195,53588701})
 ROLES={1,2,5}  # Admin, manager, supervisor. Employee is 3, NOT a numeric threshold.
 ZONE=ZoneInfo('America/New_York')
 FIELDS=('id','account_id','user_id','location_id','position_id','site_id','start_time',
@@ -97,10 +98,9 @@ class Source:
         for row in collection(result,'users'):
             identity(row,self.account)
             if row.get('role') not in (1,2,3,5): raise WatchError('unknown_wiw_role')
-            users[str(row['id'])]={'id':row['id'],'name':name(row),'role':row['role']}
-        jasons=[u for u in users.values() if u['name'].casefold()=='jason deschon']
-        if len(jasons)!=1: raise WatchError('jason_deschon_identity_needs_review')
-        return users,jasons[0]['id']
+            users[str(row['id'])]={'id':row['id'],'name':name(row),'role':row['role'],
+                                  'active':not row.get('is_deleted') and row.get('is_active') is not False}
+        return users,None
 
     def shifts(self,start,end):
         rows={};deleted=set();cursor=start
@@ -167,15 +167,14 @@ class Source:
 
 
 def qualify(user_id,users,jason):
-    # An unresolved historical assignee could have been a supervisor.
-    if user_id == -2: return True
-    user=users.get(str(user_id))
-    return bool(user and (user['role'] in ROLES or user_id==jason))
+    return user_id in WATCHED_IDS
 
 
 def resolve_user(label,users):
     if not label: return 0
     matching=[u for u in users.values() if u['name'].casefold()==str(label).casefold()]
+    active=[u for u in matching if u.get('active',True)]
+    if len(active)==1: return active[0]['id']
     matches=[u['id'] for u in matching]
     # WIW represents an unassigned shift with this label in assignment history.
     if not matches and str(label).casefold()=='open shift': return 0
@@ -208,7 +207,7 @@ def replay(history,before,users,jason,since,until):
         if kind=='published': published=True
         if kind in ('unpublished','deleted'): published=False
         # Initial creation/publication and shift acknowledgments are not schedule edits.
-        if at>since and kind not in ('created','published','confirmed') and (
+        if at>since and kind in ('time_changed','reassigned','taken','accepted','released','deleted','unpublished') and (
             old_qualifies or (published and qualify(uid,users,jason))): changes.append(event)
     return changes,uid,published
 
@@ -244,9 +243,8 @@ def collect(source,previous,at):
     users,jason=source.roster()
     start=at-timedelta(days=89);end=at+timedelta(days=settings().shift_watch_future_days)
     shifts,deleted=source.shifts(start,end)
-    swaps,swap_shifts=source.swaps()
     old_shifts=previous.get('shifts',{})
-    baseline=previous.get('checked_at')
+    baseline=previous.get('checked_at') if previous.get('watch_version')==2 else None
     alerts=[];histories={}; deferred={}
     if baseline:
         since=api_time(baseline)
@@ -275,7 +273,7 @@ def collect(source,previous,at):
             changes,_,_=replay(history,before,users,jason,shift_since,at)
             eligible=bool(before and before['published'] and any(
                 r and qualify(r['user_id'],users,jason) for r in (before,after)))
-            different=before and after and any(before.get(k)!=after.get(k) for k in FIELDS if k!='updated_at')
+            different=before and after and any(before.get(k)!=after.get(k) for k in ('start_time','end_time','user_id','published'))
             is_delete=before and not after and int(ident) in deleted
             if changes or (eligible and (different or is_delete)):
                 detail_before=before or getattr(source,'history_records',{}).get(ident)
@@ -286,32 +284,7 @@ def collect(source,previous,at):
                           '\n'.join(f'{e["type"]}: {e["attributes"].get("actor") or "Actor not supplied"} at {e["attributes"]["at"]}' for e in changes)+
                           uncertainty_notice(history,users))
                 alerts.append((digest(['shift',ident,before,after,changes]),'WIW published supervisor shift changed',body))
-        for swap in swaps.values():
-            if swap['type'] not in (1,2) or not since<api_time(swap['created_at'])<=at: continue
-            targets={swap['shift_id']}
-            if swap['type']==1:
-                statuses=swap.get('statuses') or []
-                if not isinstance(statuses,list): raise WatchError('invalid_swap_targets')
-                for entry in statuses:
-                    if not isinstance(entry,dict): raise WatchError('invalid_swap_targets')
-                    target=entry.get('shift_id')
-                    if type(target) is int and target>0: targets.add(target)
-                accepted=swap.get('accepted_id')
-                if type(accepted) is int and accepted>0: targets.add(accepted)
-            for target in sorted(targets):
-                ident=str(target);before=old_shifts.get(ident)
-                current=shifts.get(ident) or swap_shifts.get(ident)
-                history=histories.get(ident)
-                if history is None: history=source.history(target);histories[ident]=history
-                _,uid,published=replay(history,before,users,jason,since,api_time(swap['created_at']))
-                if not published or not qualify(uid,users,jason): continue
-                current=current or getattr(source,'history_records',{}).get(ident)
-                if not (current or before): raise WatchError('swap_shift_details_missing')
-                kind='Swap' if swap['type']==1 else 'Drop'
-                creator=users.get(str(swap.get('creator_id')),{}).get('name','Actor not supplied')
-                body=f'{kind} requested for a published supervisor shift.\nRequest ID: {swap["id"]}\nRequested by: {creator}\n'+summary(ident,before,current,[],users)+uncertainty_notice(history,users)
-                alerts.append((digest(['swap',swap['id'],target]),f'WIW supervisor shift {kind.lower()} requested',body))
-    return {'shifts':shifts,'deleted':sorted(deleted),'checked_at':at.isoformat(),'deferred_since':deferred,
+    return {'watch_version':2,'shifts':shifts,'deleted':sorted(deleted),'checked_at':at.isoformat(),'deferred_since':deferred,
             'missing_history':getattr(source,'missing_history',[])},alerts
 
 
