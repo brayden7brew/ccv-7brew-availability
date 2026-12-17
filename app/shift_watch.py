@@ -247,24 +247,32 @@ def collect(source,previous,at):
     swaps,swap_shifts=source.swaps()
     old_shifts=previous.get('shifts',{})
     baseline=previous.get('checked_at')
-    alerts=[];histories={}
+    alerts=[];histories={}; deferred={}
     if baseline:
         since=api_time(baseline)
         if at-since>timedelta(days=89): raise WatchError('history_retention_gap_needs_review')
         for ident in set(shifts)|set(old_shifts)|{str(i) for i in deleted}:
             before=old_shifts.get(ident);after=shifts.get(ident)
             if not before and not after and int(ident) in previous.get('deleted',[]): continue
-            if before==after and int(ident) not in deleted: continue
+            if before==after and int(ident) not in deleted and ident not in previous.get('deferred_since',{}): continue
             # Retired shifts outside our history window aren't inferred to be deleted.
             if before and not after and int(ident) not in deleted:
                 if not start<=api_time(before['start_time'])<end: continue
                 raise WatchError('shift_missing_without_delete_evidence')
             history=source.history(int(ident));histories[ident]=history
-            # Do not advance a snapshot past changes made during this scan.
+            # Retain the prior state and its own cursor for a shift changed while
+            # scanning; other shifts can advance without losing its history.
             if (after and api_time(after['updated_at'])>at) or any(
                 api_time(e['attributes']['at'])>at for e in history if e['type']!='current'):
-                raise WatchError('shift_changed_during_scan_retry')
-            changes,_,_=replay(history,before,users,jason,since,at)
+                deferred[ident]=previous.get('deferred_since',{}).get(ident,baseline)
+                if before: shifts[ident]=before
+                else: shifts.pop(ident,None)
+                if int(ident) in previous.get('deleted',[]): deleted.add(int(ident))
+                else: deleted.discard(int(ident))
+                continue
+            shift_since=api_time(previous.get('deferred_since',{}).get(ident,baseline))
+            if at-shift_since>timedelta(days=89): raise WatchError('history_retention_gap_needs_review')
+            changes,_,_=replay(history,before,users,jason,shift_since,at)
             eligible=bool(before and before['published'] and any(
                 r and qualify(r['user_id'],users,jason) for r in (before,after)))
             different=before and after and any(before.get(k)!=after.get(k) for k in FIELDS if k!='updated_at')
@@ -303,7 +311,7 @@ def collect(source,previous,at):
                 creator=users.get(str(swap.get('creator_id')),{}).get('name','Actor not supplied')
                 body=f'{kind} requested for a published supervisor shift.\nRequest ID: {swap["id"]}\nRequested by: {creator}\n'+summary(ident,before,current,[],users)+uncertainty_notice(history,users)
                 alerts.append((digest(['swap',swap['id'],target]),f'WIW supervisor shift {kind.lower()} requested',body))
-    return {'shifts':shifts,'deleted':sorted(deleted),'checked_at':at.isoformat(),
+    return {'shifts':shifts,'deleted':sorted(deleted),'checked_at':at.isoformat(),'deferred_since':deferred,
             'missing_history':getattr(source,'missing_history',[])},alerts
 
 

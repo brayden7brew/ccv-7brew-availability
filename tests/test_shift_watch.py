@@ -92,6 +92,22 @@ def test_reverted_change_uses_history():
     assert alerts[0][2].count('time changed:')==2
 
 
+def test_shift_changed_during_scan_is_retried_without_losing_history():
+    before=shift()
+    after=shift(notes='Changed',updated_at=(T+timedelta(minutes=1)).isoformat())
+    history=[event(hours=-1),event(hours=1)]
+    snapshot,alerts=watch.collect(FakeSource({'7':after},history),previous(before),T)
+    assert not alerts
+    assert snapshot['shifts']['7']==before
+    assert snapshot['deferred_since']['7']==previous(before)['checked_at']
+    later=T+timedelta(hours=2)
+    snapshot,alerts=watch.collect(FakeSource({'7':after},history),snapshot,later)
+    assert len(alerts)==1
+    assert alerts[0][2].count('time time')==0
+    assert alerts[0][2].count('time changed:')==2
+    assert not snapshot['deferred_since']
+
+
 def test_new_shift_created_published_then_edited_between_checks():
     history=[event('created',hours=-4,user='Jason DeSchon'),event('published',hours=-3),event()]
     _,alerts=watch.collect(FakeSource({'7':shift(3)},history),
@@ -215,8 +231,8 @@ def test_missing_history_and_malformed_or_incomplete_reads():
     assert source.history(7)==[] and source.missing_history==[7]
     with pytest.raises(watch.WatchError): watch.shift_record(shift(account_id=99),10)
     assert watch.resolve_user('Unknown',USERS)==-2
-    with pytest.raises(watch.WatchError):
-        watch.collect(FakeSource({'7':shift(updated_at=(T+timedelta(seconds=1)).isoformat())}),previous(),T)
+    snapshot,_=watch.collect(FakeSource({'7':shift(updated_at=(T+timedelta(seconds=1)).isoformat())}),previous(),T)
+    assert '7' in snapshot['deferred_since']
 
 
 def test_swap_target_supervisor_shift_also_alerts():
