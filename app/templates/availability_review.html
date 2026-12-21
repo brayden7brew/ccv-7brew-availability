@@ -1,0 +1,35 @@
+{% extends 'base.html' %}
+{% block head %}<link rel="stylesheet" href="/static/availability-review.css">{% endblock %}
+{% block content %}
+{% include 'request_tabs.html' %}
+<div class="heading"><h1>Availability requests</h1><a class="button" href="/requests/new">+ Update my hours</a></div>
+<div class="review-list">
+<label>Stand<select id="review-stand"><option value="">All stands</option>{% for stand in stands %}<option>{{ stand }}</option>{% endfor %}</select></label>
+{% if processing %}<p class="banner" data-requests-processing>Approved requests are syncing in the background.</p><script src="/static/request-status.js" defer></script>{% endif %}
+{% macro group(title,rows,queue=false,closed=false) %}
+{% set tag='details' if closed else 'section' %}
+<{{ tag }} class="review-group">
+{% if closed %}<summary>{% else %}<h2>{% endif %}
+{{ title }} (<span aria-live="polite" data-count>{{ rows|length }}</span>)
+{% if queue %}<small>Oldest first</small>{% endif %}
+{% if closed %}</summary>{% else %}</h2>{% endif %}
+<div class="review-row review-head"><span>Employee</span><span>Stand</span><span>Submitted</span><span>Starts</span><span>{{ 'Waiting' if queue else 'Status' }}</span></div>
+{% for row in rows %}
+<a class="review-row" data-stand="{{ row.location }}" href="/requests/{{ row.id }}">
+<strong>{{ row.name }}</strong><span class="stand-name">{{ row.location }}</span>
+<span class="when"><small>Submitted</small>{{ row.created|local_datetime }}</span>
+<span class="when"><small>Starts</small>{{ row.effective|date_label if row.effective else '—' }}</span>
+{% if queue %}{% set tone,label=waits[row.id] %}<span class="badge {{ tone }}">{{ label }}</span>
+{% else %}<span class="badge status-{{ row.status }}">{{ status_labels.get(row.status,row.status|replace('_',' ')) }}</span>{% endif %}
+<span class="go" aria-hidden="true">›</span></a>
+{% endfor %}
+<p data-empty {% if rows %}hidden{% endif %}>No matching requests.</p>
+</{{ tag }}>
+{% endmacro %}
+{{ group('Pending review',pending,true) }}
+<div class="review-key"><span class="late">72+ hours</span><span class="due">48 to under 72 hours</span><span class="recent">Under 48 hours</span></div>
+{% if attention %}{{ group('Sync status and issues',attention) }}{% endif %}
+{{ group('Request history',history,false,true) }}
+</div>
+<script src="/static/availability-review.js" defer></script>
+{% endblock %}

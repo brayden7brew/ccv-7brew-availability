@@ -211,6 +211,10 @@ def dashboard(request: Request, page_number: int = 1, db=Depends(get_db)):
     visible = select(Change).where(Change.action != 'time_off', Change.status!='withdrawn', ~select(Audit.id).where(
         Audit.change_id == Change.id, Audit.event == 'employee_archived').exists(), or_(Change.employee_id == user.id,
         Change.location.in_(locations)))
+    from .time_off_policy import is_brenda
+    if is_brenda(user) and not request.session.get('employee_view'):
+        from .availability_review import review_context
+        return page(request,'availability_review.html',user=user,**review_context(db,visible))
     changes = db.scalars(visible.order_by(Change.created.desc(), Change.id.desc()).offset((page_number-1)*50).limit(50)).all()
     attention = db.scalars(visible.where(Change.status.in_(['pending', 'approval_failed', 'needs_reconciliation']),
         or_(Change.status != 'pending', Change.employee_id != user.id))
