@@ -67,3 +67,48 @@
     window.setTimeout(refresh, 5000);
   }
 })();
+
+document.querySelectorAll('.blackout-stand[data-stand]').forEach(stand => {
+  const retry = stand.querySelector('[data-retry-counts]');
+  if (!retry) return;
+  const rows = stand.querySelectorAll('[data-usage]');
+  const query = new URLSearchParams({location: stand.dataset.stand});
+  let loading = false;
+  async function loadCounts() {
+    if (loading || !stand.open) return;
+    loading = true;
+    retry.hidden = true;
+    try {
+      while (stand.open) {
+        const response = await fetch('/time-off/blackouts/counts?' + query, {cache: 'no-store'});
+        if (response.status === 202) {
+          await new Promise(resolve => setTimeout(resolve, 3000));
+          continue;
+        }
+        if (!response.ok) throw new Error();
+        const counts = await response.json();
+        rows.forEach(row => {
+          const {used, maximum, unavailable, approved, both} = counts[row.dataset.usage];
+          const remaining = maximum - used;
+          const status = remaining > 0 ? remaining + ' remaining' :
+            remaining === 0 ? 'Full' : (-remaining) + ' over cap';
+          row.querySelector('strong').textContent = 'People counted toward cap: ' + used + ' of ' + maximum + ' · ' + status;
+          row.querySelector('span').textContent = 'Unavailable all day: ' + unavailable +
+            ' · Approved time off: ' + approved + (both ? ' · In both groups: ' + both : '');
+        });
+        break;
+      }
+    } catch {
+      rows.forEach(row => {
+        row.querySelector('strong').textContent = 'People counted toward cap';
+        row.querySelector('span').textContent = 'Couldn’t verify counts. Try again shortly.';
+      });
+      retry.hidden = false;
+    } finally {
+      loading = false;
+    }
+  }
+  stand.addEventListener('toggle', loadCounts);
+  retry.addEventListener('click', loadCounts);
+  loadCounts();
+});

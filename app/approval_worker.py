@@ -51,3 +51,22 @@ def process_approval(factory=SessionLocal, api_factory=WIW):
                     db.commit()
             return 1
     return 0
+
+
+def expire_pending_availability(today, factory=SessionLocal):
+    """Close only undecided weekly requests, with no WIW writes or emails."""
+    from datetime import date
+    with factory() as db:
+        rows = db.scalars(select(Change).where(
+            Change.action == 'weekly', Change.status == 'pending',
+            Change.proposed['effective_date'].as_string() < today.isoformat()
+        ).order_by(Change.id).with_for_update()).all()
+        for row in rows:
+            try:
+                effective = date.fromisoformat(row.proposed['effective_date'])
+            except (ValueError, TypeError, KeyError):
+                continue
+            if effective < today:
+                row.status = 'expired'
+                audit(db, row, None, 'expired', {'effective_date': effective.isoformat()})
+        db.commit()

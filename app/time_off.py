@@ -158,18 +158,19 @@ def blackout_interval(blackout):
     return a,a.replace(hour=finish)
 
 
-def blocked_people(db,api,blackout,external,cache):
+def absence_groups(db,api,blackout,external,cache):
     """Count full-operating-day unavailability plus overlapping approved time off."""
     a,b=blackout_interval(blackout)
     opening=a.replace(hour=5);closing=a.replace(hour=closing_hour(blackout.day))
     people=list(db.scalars(select(User).where(User.active.is_(True),User.location==blackout.location)))
-    ids={p.id for p in people};wid={p.wiw_user_id:p.id for p in people};blocked=set()
+    ids={p.id for p in people};wid={p.wiw_user_id:p.id for p in people};unavailable=set()
     from .availability_preview import preview
     for person in people:
         key=(person.id,blackout.day)
         if key not in cache:
             event_key=('events',person.id)
             if event_key not in cache:
+                if api is None: raise WIWError('Stand roster changed. Refresh the counts.')
                 first,last=cache.get('range',(a.replace(hour=0),a.replace(hour=0)+timedelta(days=1)))
                 cache[event_key]=api.read(person.wiw_user_id,first.isoformat(),last.isoformat())['availabilityevents']
             events=cache[event_key]
@@ -180,20 +181,26 @@ def blocked_people(db,api,blackout,external,cache):
             lo=opening+timedelta(seconds=win['top']*648)
             hi=lo+timedelta(seconds=win['height']*648)
             available+=max(0,(min(closing,hi)-max(opening,lo)).total_seconds())
-        if available<=0.01: blocked.add(person.id)
+        if available<=0.01: unavailable.add(person.id)
+    approved=set()
     for item in external:
         if item['user_id'] not in wid or item.get('user_status',item.get('status'))!=2: continue
         try:
             lo,hi=parse(item['start_time']),parse(item['end_time'])
             if lo.tzinfo is None or hi.tzinfo is None or hi<=lo: raise ValueError()
-            if overlaps(a,b,lo,hi): blocked.add(wid[item['user_id']])
+            if overlaps(a,b,lo,hi): approved.add(wid[item['user_id']])
         except (KeyError,ValueError,TypeError): raise WIWError('Could not verify existing time-off dates.') from None
     for change in db.scalars(select(Change).where(Change.action=='time_off',Change.employee_id.in_(ids),
                             Change.status.in_(RESERVED))):
         if change.dry_run is not None and change.dry_run!=settings().dry_run: continue
         lo,hi=interval(change.proposed)
-        if overlaps(a,b,lo,hi): blocked.add(change.employee_id)
-    return blocked,a,b
+        if overlaps(a,b,lo,hi): approved.add(change.employee_id)
+    return unavailable,approved
+
+
+def blocked_people(db,api,blackout,external,cache):
+    unavailable,approved=absence_groups(db,api,blackout,external,cache)
+    return unavailable | approved,*blackout_interval(blackout)
 
 
 def capacity(db,api,user,proposed,exclude=None):
@@ -262,6 +269,34 @@ def blackout_request_counts(db,blackouts):
         counts[row.id]={'requests':len(matching),
                         'approved':sum(change.status in RESERVED for change in matching)}
     return counts
+
+
+@router.get('/time-off/blackouts/counts')
+def blackout_people_counts(request:Request,location:str,db=Depends(get_db)):
+    from .blackout_snapshot import snapshot
+    from fastapi.responses import JSONResponse
+    user=actor_for(request,db,management=True)
+    if location not in blackout_stands(db,user):
+        raise HTTPException(403,'You cannot view this stand.')
+    rows=db.scalars(select(Blackout).where(Blackout.location==location,
+        Blackout.day>=local_today()).order_by(Blackout.day)).all()
+    if not rows: return {}
+    people=tuple((p.id,p.wiw_user_id) for p in db.execute(select(User.id,User.wiw_user_id)
+        .where(User.active.is_(True),User.location==location).order_by(User.id)))
+    try:
+        data=snapshot(location,people,rows[0].day,rows[-1].day)
+        if data is None: return JSONResponse({},status_code=202)
+        external,events=data
+        cache=dict(events)
+        counts={}
+        for row in rows:
+            unavailable,approved=absence_groups(db,None,row,external,cache)
+            counts[row.id]={'used':len(unavailable | approved),'maximum':row.maximum,
+                            'unavailable':len(unavailable),'approved':len(approved),
+                            'both':len(unavailable & approved)}
+        return counts
+    except (WIWError,ValueError,KeyError,TypeError):
+        raise HTTPException(503,'Could not verify blackout counts. Try again shortly.') from None
 
 
 @router.get('/time-off')

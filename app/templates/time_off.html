@@ -5,10 +5,10 @@
 {% if manage_locations %}<details class="card"><summary>Create blackout date</summary><form method="post" action="/time-off/blackouts" data-blackout-form><input type="hidden" name="csrf" value="{{ csrf }}">{% if can_manage_all_blackouts %}<fieldset><legend>Stands</legend><label class="check"><input type="checkbox" name="all_stands"> All stands</label><p class="muted">Or select specific stands:</p><div data-blackout-stands>{% for location in manage_locations %}<label class="check"><input type="checkbox" name="locations" value="{{ location }}"> {{ location }}</label>{% endfor %}</div></fieldset>{% endif %}<div class="split">{% if not can_manage_all_blackouts %}{% if manage_locations|length==1 %}<label>Stand<input value="{{ manage_locations[0] }}" readonly><input type="hidden" name="location" value="{{ manage_locations[0] }}"></label>{% else %}<label>Stand<select name="location">{% for location in manage_locations %}<option>{{ location }}</option>{% endfor %}</select></label>{% endif %}{% endif %}<label>Date<input type="date" name="day" required></label></div><p class="muted">Applies to the whole day, from 5 AM to close. Friday and Saturday close at 11 PM; Sunday–Thursday close at 10 PM.</p><label>Maximum people unavailable<input name="maximum" type="number" min="0" max="1000" value="0" required></label><label>Explanation shown to employees<input name="explanation" maxlength="500" required placeholder="Holiday or expected high volume"></label><p class="muted">Saving the same stand and date updates its limit. For multiple stands, the limit applies separately at each stand. Zero blocks all time-off requests during working hours that day. Existing approvals are kept if you lower a limit.</p><button>Save blackout</button></form></details>{% endif %}
 {% if user.role in ('manager','admin') %}
 <details class="card blackout-list"><summary>Blackout dates</summary>
-<p class="muted">The limit includes regular unavailability and approved time off.</p>
+<p class="muted">The cap counts each person once. Regular unavailability counts only for the full workday. Approved time off counts even for part of the day.</p>
 {% for location in manage_locations %}
 {% set stand_blackouts = blackouts|selectattr('location', 'equalto', location)|list %}
-<details class="blackout-stand"><summary>{{ location }} <span class="muted">({{ stand_blackouts|length }})</span></summary>
+<details class="blackout-stand" data-stand="{{ location }}"><summary>{{ location }} <span class="muted">({{ stand_blackouts|length }})</span></summary>
 {% for row in stand_blackouts %}
 <article class="time-off-blackout">
 <strong>{{ row.day|date_label }} · {{ blackout_label(row) }}</strong>
@@ -18,6 +18,10 @@
 <div><dt>Approved</dt><dd>{{ blackout_counts[row.id].approved }}</dd></div>
 <div><dt>Cap</dt><dd>{{ row.maximum }}</dd></div>
 </dl>
+<div class="blackout-usage" data-usage="{{ row.id }}" aria-live="polite">
+<strong>People counted toward cap</strong>
+<span>Checking…</span>
+</div>
 <details><summary>Edit blackout</summary>
 <form method="post" action="/time-off/blackouts/{{ row.id }}">
 <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="edit">
@@ -34,6 +38,7 @@
 </form>
 </article>
 {% else %}<p class="muted">No upcoming blackout dates for this stand.</p>{% endfor %}
+{% if stand_blackouts %}<button type="button" class="quiet" data-retry-counts hidden>Retry counts</button>{% endif %}
 </details>
 {% else %}<p class="muted">No stands assigned.</p>{% endfor %}
 </details>

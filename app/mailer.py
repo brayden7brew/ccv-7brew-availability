@@ -88,8 +88,20 @@ def main():
         start_thread()
         from .portal_health import start_thread as start_health_thread
         start_health_thread()
+    from .approval_worker import process_approval, expire_pending_availability
+    from .weekly import local_today
+    last_cleanup = None
+    retry_after = 0
     while True:
-        from .approval_worker import process_approval
+        today = local_today()
+        if today != last_cleanup and time.monotonic() >= retry_after:
+            try:
+                expire_pending_availability(today)
+                last_cleanup = today
+            except Exception as exc:
+                # A cleanup failure must not interrupt approvals or email delivery.
+                print(f'Availability expiration failed: {type(exc).__name__}', flush=True)
+                retry_after = time.monotonic() + 300
         from .webhooks import process_webhooks
         process_webhooks()
         process_approval()

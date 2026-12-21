@@ -43,3 +43,39 @@ def test_other_managers_keep_cards(client,db):
 def test_wait_colors():
     at=now()
     assert [waiting(at-timedelta(hours=h),at)[0] for h in (47,48,71,72)]==['recent','due','due','late']
+
+
+def test_daily_cleanup_only_expires_past_pending_availability(client, db):
+    from sqlalchemy import select
+    from sqlalchemy.orm import sessionmaker
+    from app.approval_worker import expire_pending_availability
+    from app.models import Audit, EmailOutbox
+    from app.weekly import local_today
+    today = local_today()
+    def add(days, status='pending', action='weekly'):
+        row = Change(employee_id=1, wiw_user_id=1, location='North', action=action,
+                     status=status, before={}, read_start='', read_end='',
+                     proposed={'effective_date': (today+timedelta(days=days)).isoformat()})
+        db.add(row)
+        return row
+    past, current, future = add(-1), add(0), add(1)
+    off = add(-1, action='time_off')
+    keep = {status:add(-1,status) for status in
+            ('applied','queued','applying','approval_failed','needs_reconciliation','rejected')}
+    db.commit()
+    factory = sessionmaker(db.get_bind())
+    for _ in range(2):
+        expire_pending_availability(today, factory)
+    db.expire_all()
+    assert past.status == 'expired'
+    assert current.status == future.status == off.status == 'pending'
+    assert all(row.status == status for status,row in keep.items())
+    assert db.scalars(select(Audit.change_id).where(Audit.event=='expired')).all() == [past.id]
+    assert db.scalar(select(EmailOutbox.id)) is None
+    sign_in(client,'manager@test.local')
+    html = client.get('/requests').text
+    assert f'href="/requests/{past.id}"' not in html
+    assert f'href="/requests/{current.id}"' in html
+    expire_pending_availability(today+timedelta(days=1), factory)
+    db.refresh(current)
+    assert current.status == 'expired'

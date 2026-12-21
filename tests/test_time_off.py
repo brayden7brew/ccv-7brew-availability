@@ -650,3 +650,53 @@ def test_partial_approved_time_off_still_counts(db,pilot):
     start=datetime.combine(row.day,time(9),ZoneInfo(settings().business_timezone))
     external=[{'user_id':1,'status':2,'start_time':start.isoformat(),'end_time':(start+timedelta(hours=1)).isoformat()}]
     assert blocked_people(db,api,row,external,{})[0]=={1}
+
+
+def test_blackout_usage_by_person(client,db,pilot,monkeypatch):
+    from app import blackout_snapshot
+    row=blackout(db,1,'all_day')
+    start=datetime.combine(row.day,time(9),ZoneInfo(settings().business_timezone))
+    end=start+timedelta(hours=1)
+    url='/time-off/blackouts/counts?location=North'
+    sign_in(client)
+    assert client.get(url).status_code==403
+    sign_in(client,'other@test.local')
+    assert client.get(url).status_code==403
+    sign_in(client,'manager@test.local')
+    monkeypatch.setattr(blackout_snapshot,'snapshot',lambda *args:None)
+    assert client.get(url).status_code==202
+    assert f'data-usage="{row.id}"' in client.get('/time-off').text
+    events={('events',1):[{'type':1,'start_time':start.replace(hour=5).isoformat(),
+        'end_time':start.replace(hour=23).isoformat()}],('events',2):[]}
+    external=[{'user_id':uid,'status':2,'start_time':start.isoformat(),'end_time':end.isoformat()}
+              for uid in (1,1,3)]
+    monkeypatch.setattr(blackout_snapshot,'snapshot',lambda *args:(external,events))
+    def counts(): return client.get(url).json()[str(row.id)]
+    assert counts()==dict(used=1,maximum=1,approved=1,unavailable=1,both=1)
+    change=Change(employee_id=2,location='North',wiw_user_id=2,action='time_off',status='pending',
+        proposed={'start':start.isoformat(),'end':end.isoformat(),'full_day':False},
+        before={},read_start=start.isoformat(),read_end=end.isoformat())
+    db.add(change);db.commit()
+    assert counts()['used']==1
+    change.status='applied';db.commit()
+    assert counts()==dict(used=2,maximum=1,approved=2,unavailable=1,both=1)
+    def fail(*args): raise WIWError('timeout')
+    monkeypatch.setattr(blackout_snapshot,'snapshot',fail)
+    assert client.get(url).status_code==503
+
+
+def test_blackout_display_background_read(client,db,pilot,monkeypatch):
+    from app import blackout_snapshot as display
+    monkeypatch.setattr(display,'_jobs',{})
+    row=blackout(db,4,'all_day')
+    sign_in(client,'manager@test.local')
+    url='/time-off/blackouts/counts?location=North'
+    assert client.get(url).status_code==202
+    job=display._jobs['North'][1]
+    job.result(timeout=5)
+    assert client.get(url).json()[str(row.id)]==dict(used=0,maximum=4,approved=0,unavailable=0,both=0)
+    assert display._jobs['North'][1] is job
+    db.get(User,1).active=False
+    db.commit()
+    assert client.get(url).status_code==202
+    display._jobs['North'][1].result(timeout=5)

@@ -64,3 +64,5 @@ button:disabled{opacity:.5;cursor:not-allowed}
 .request-tabs a{padding:.65rem 1.1rem;border-radius:.6rem;text-decoration:none;font-weight:700}
 .request-tabs a[aria-current="page"]{background:#8a2432;color:#fff}
 .request-tabs a:focus-visible{outline:3px solid #d9a93e;outline-offset:3px}
+.blackout-usage{background:rgba(120,145,130,.1);border-radius:.65rem;padding:.85rem 1rem;margin-bottom:1rem}
+.blackout-usage span{display:block;margin-top:.3rem;font-size:.94rem}
