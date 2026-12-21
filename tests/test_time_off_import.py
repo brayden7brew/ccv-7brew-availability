@@ -201,3 +201,19 @@ def test_new_portal_leadership_override_and_missing_failure_details(client,db,re
     api=CreateAPI()
     assert process_time_off(sessionmaker(db.bind,expire_on_commit=False),lambda:api)==1
     db.refresh(change);assert change.status=='applied' and len(api.writes)==1
+
+
+@pytest.mark.parametrize('mutation',[None,'user_id','type_id','days_requested','user_status'])
+def test_existing_wiw_approval_requires_exact_match(client,db,ready,monkeypatch,mutation):
+    api=API()
+    import_requests(db,ready,[901],api,apply=True)
+    change=db.scalar(select(Change))
+    csrf=sign_in(client,'manager@test.local')
+    monkeypatch.setattr('app.time_off.WIW',lambda:api)
+    client.post(f'/time-off/{change.id}/decision',data={'csrf':csrf,'decision':'approve'})
+    api.record.update(status=2,user_status=2)
+    if mutation: api.record[mutation]=999
+    assert process_time_off(sessionmaker(db.bind,expire_on_commit=False),lambda:api)==1
+    db.refresh(change)
+    assert change.status==('approval_failed' if mutation else 'reconciled_applied')
+    assert all(method=='GET' for method,_,_ in api.calls)

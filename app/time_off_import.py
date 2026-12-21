@@ -104,6 +104,21 @@ def process_imported(db, actor, change, api):
     original=change.before['request']
     if change.event_id!=original['id']: raise WIWError('Imported request link changed.')
     current=api.call('GET',f'/2/requests/{change.event_id}').get('request')
+    # A manager may have already completed this exact approval directly in WIW.
+    if (target==2 and current and current.get('status')==current.get('user_status')==2
+            and not settings().dry_run and settings().wiw_mode=='live'
+            and current.get('account_id')==settings().wiw_account_id
+            and current.get('user_id')==change.wiw_user_id
+            and signature(current)==signature(original)
+            and current.get('days_requested')==original.get('days_requested')):
+        start,end=interval(change.proposed)
+        if (parse(current['start_time'])==start and
+                parse(current['end_time'])==end-timedelta(seconds=int(change.proposed['full_day']))):
+            change.status='reconciled_applied'
+            audit(db,change,actor,'reconciled_applied',{'wiw_id':change.event_id,
+                  'reason':'Matching approval already recorded in When I Work.'})
+            db.commit()
+            return
     if (not current or signature(current)!=signature(original) or current.get('status')!=0
             or current.get('user_status')!=0):
         raise WIWError('The original WIW request changed. Review it before deciding.')
