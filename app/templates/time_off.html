@@ -16,12 +16,9 @@
 <dl class="blackout-metrics">
 <div><dt>Requests</dt><dd>{{ blackout_counts[row.id].requests }}</dd></div>
 <div><dt>Approved</dt><dd>{{ blackout_counts[row.id].approved }}</dd></div>
+<div><dt>People off</dt><dd data-usage="{{ row.id }}" aria-live="polite" title="Checking capacity">…</dd></div>
 <div><dt>Cap</dt><dd>{{ row.maximum }}</dd></div>
 </dl>
-<div class="blackout-usage" data-usage="{{ row.id }}" aria-live="polite">
-<strong>People counted toward cap</strong>
-<span>Checking…</span>
-</div>
 <details><summary>Edit blackout</summary>
 <form method="post" action="/time-off/blackouts/{{ row.id }}">
 <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="action" value="edit">

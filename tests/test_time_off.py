@@ -665,7 +665,11 @@ def test_blackout_usage_by_person(client,db,pilot,monkeypatch):
     sign_in(client,'manager@test.local')
     monkeypatch.setattr(blackout_snapshot,'snapshot',lambda *args:None)
     assert client.get(url).status_code==202
-    assert f'data-usage="{row.id}"' in client.get('/time-off').text
+    html=client.get('/time-off').text
+    metrics=html.split('<dl class="blackout-metrics">')[1].split('</dl>')[0]
+    assert f'<dt>People off</dt><dd data-usage="{row.id}"' in metrics
+    assert metrics.index('Approved') < metrics.index('People off') < metrics.index('Cap')
+    assert 'blackout-usage' not in html
     events={('events',1):[{'type':1,'start_time':start.replace(hour=5).isoformat(),
         'end_time':start.replace(hour=23).isoformat()}],('events',2):[]}
     external=[{'user_id':uid,'status':2,'start_time':start.isoformat(),'end_time':end.isoformat()}
