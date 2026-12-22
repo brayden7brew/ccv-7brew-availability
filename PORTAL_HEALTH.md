@@ -12,7 +12,9 @@ Set the flag to false and restart to disable it.
 Checks portal `/healthz`, failed/conflicted availability and time-off requests,
 approval/deletion queues without progress for an hour, failed/overdue employee
 sync batches, notification delivery failures, and enabled supervisor shift
-monitoring. Archived employees' requests are excluded. It does not read arbitrary
+monitoring. Both scans exclude archived employees and time-off approval failures
+whose latest failure confirms a full blackout. Unconfirmed writes and technical
+failures still trigger alerts. It does not read arbitrary
 Render logs, GitHub CI, or audit every live WIW record.
 
 Only automatic repair: requeue a notification marked `missing_address` with zero

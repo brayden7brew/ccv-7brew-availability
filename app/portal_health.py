@@ -34,6 +34,14 @@ def probe():
         return 'The portal health check could not be reached.'
 
 
+def capacity_blocked(db, change):
+    """Only an identified capacity refusal is an expected approval failure."""
+    if change.action != 'time_off' or change.status != 'approval_failed':
+        return False
+    from .time_off import blackout_failure
+    return blackout_failure(db, change) is not None
+
+
 def collect(db, at, health_probe=probe):
     issues, repairs = [], []
     def issue(key, text):
@@ -43,6 +51,7 @@ def collect(db, at, health_probe=probe):
     for c, person in db.execute(select(Change, User).join(User, User.id == Change.employee_id).where(
             User.active.is_(True), Change.status.in_(['submission_check', 'submission_failed', 'conflict', 'approval_failed', 'needs_reconciliation',
                 'queued', 'withdrawal_queued', 'preparing', 'applying']))):
+        if capacity_blocked(db, c): continue
         latest = db.scalar(select(func.max(Audit.created)).where(Audit.change_id == c.id)) or c.created
         if c.status=='submission_check' and utc(at)-utc(c.created)<timedelta(hours=1): continue
         if c.status in ('queued', 'withdrawal_queued', 'preparing', 'applying') and utc(at)-utc(latest) < timedelta(hours=1):
@@ -132,10 +141,12 @@ def collect_critical(db, at, health_probe):
         func.coalesce(latest, Change.created) < at - timedelta(minutes=15)))
     if stuck:
         issues.append(dict(key='queue-overdue', text=f'{stuck} requests have been waiting for processing for over 15 minutes. Check the worker before retrying.'))
-    for ident, action in db.execute(select(Change.id, Change.action).join(User, User.id == Change.employee_id)
+    for change in db.scalars(select(Change).join(User, User.id == Change.employee_id)
             .where(User.active.is_(True), Change.status.in_(['needs_reconciliation','approval_failed','submission_failed']),
                    func.coalesce(latest, Change.created) < at - timedelta(minutes=5))):
-        path = 'time-off' if action == 'time_off' else 'requests'
+        if capacity_blocked(db, change): continue
+        ident = change.id
+        path = 'time-off' if change.action == 'time_off' else 'requests'
         issues.append(dict(key=f'review:{ident}', text=f'Request #{ident} needs review. Check its status before retrying. '
                            + settings().public_base_url.rstrip('/') + f'/{path}/{ident}'))
     return issues, []

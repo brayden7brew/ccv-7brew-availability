@@ -83,3 +83,29 @@ def test_disabled_does_not_read_or_send(db,monkeypatch):
     monkeypatch.setattr(health,'settings',lambda:cfg)
     def unexpected(*args): raise AssertionError('must not run')
     assert health.check_once(unexpected,unexpected,AT,unexpected)=='disabled'
+
+
+def test_full_blackouts_silent_until_new_technical_failure(db, monkeypatch):
+    factory = setup(monkeypatch, db)
+    sent = []
+    ids = []
+    for details in ({'reason': 'blackout_full'},
+                    {'message': '2027-01-01: Whole day · 5 AM–11 PM is full (10 allowed). Holiday'}):
+        ident = change(db, 'approval_failed')
+        ids.append(ident)
+        db.get(Change, ident).action = 'time_off'
+        db.add(Audit(change_id=ident, event='approval_failed', details=details, created=AT))
+        db.commit()
+    for critical in (True, False):
+        assert health.check_once(factory, sent.append, AT+timedelta(minutes=10),
+                                 lambda: '', critical=critical) == 'checked'
+    assert not sent
+    assert all(db.get(Change, ident).status == 'approval_failed' for ident in ids)
+    db.add(Audit(change_id=ids[0], event='approval_failed', details={'reason': 'timeout'},
+                 created=AT+timedelta(hours=1)))
+    db.get(Change, ids[1]).status = 'needs_reconciliation'
+    db.commit()
+    for critical in (True, False):
+        assert health.check_once(factory, sent.append, AT+timedelta(hours=9),
+                                 lambda: '', critical=critical) == 'sent'
+        assert all(f'#{ident} ' in sent[-1].body or f'#{ident}:' in sent[-1].body for ident in ids)
