@@ -341,3 +341,16 @@ def test_expired_capacity_deadline_does_not_call_network(monkeypatch):
     monkeypatch.setattr('httpx.Client', unexpected)
     with pytest.raises(WIWError, match='took too long'):
         WIW(deadline=monotonic()-1).call('GET','/2/users')
+
+
+def test_long_timeout_only_for_bulk_availability_report(monkeypatch):
+    live(monkeypatch)
+    timeouts=[]
+    def handle(request):
+        timeouts.append(request.extensions['timeout']['read'])
+        return httpx.Response(200,json={})
+    api=WIW(httpx.MockTransport(handle),report_timeout=90)
+    api.call('GET','/2/availabilityevents',params={'include_all':'true'})
+    api.call('GET','/2/availabilityevents',params={'user_id':20})
+    api.call('GET','/2/requests')
+    assert timeouts==[90,20,20]

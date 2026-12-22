@@ -779,3 +779,32 @@ def test_new_blackout_uses_latest_approved_availability_before_report(client,db,
     assert client.post('/time-off',data=data(token)).status_code==409
     schedule('all_day')
     assert client.post('/time-off',data=data(token),follow_redirects=False).status_code==303
+
+
+def test_blackouts_drop_from_list_and_counts_after_local_midnight(client,db,pilot,monkeypatch):
+    today=local_today()
+    row=Blackout(location='North',day=today,period='all_day',maximum=0,explanation='Today only')
+    db.add(row);db.commit()
+    sign_in(client,'manager@test.local')
+    assert 'Today only' in client.get('/time-off').text
+    monkeypatch.setattr('app.time_off.local_today',lambda:today+timedelta(days=1))
+    assert 'Today only' not in client.get('/time-off').text
+    assert client.get('/time-off/blackouts/counts?location=North').json()=={}
+    assert db.get(Blackout,row.id) is not None
+
+
+def test_long_range_returns_ready_counts_while_worker_populates_later_dates(client,db,pilot,monkeypatch):
+    from app import blackout_snapshot as display
+    row=blackout(db,4,'all_day')
+    display.refresh_reports(sessionmaker(db.bind,expire_on_commit=False))
+    for days in (30,90):
+        db.add(Blackout(location='North',day=row.day+timedelta(days=days),period='all_day',
+                       maximum=1,explanation='Later'))
+    db.commit()
+    def forbidden(*args): raise AssertionError('Duplicate bulk lookup')
+    monkeypatch.setattr(display,'snapshot',forbidden)
+    sign_in(client,'manager@test.local')
+    response=client.get('/time-off/blackouts/counts?location=North')
+    assert response.status_code==202
+    assert list(response.json())==[str(row.id)]
+    assert response.json()[str(row.id)]['used']==0

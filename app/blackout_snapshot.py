@@ -13,12 +13,13 @@ from .wiw import WIW
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="blackout-display")
 _lock = Lock()
 _jobs = {}
+REPORT_DAYS = 28
 
 
 def _read(people, first, last):
     """One manager-level availability report plus paginated time off per date range."""
     from .wiw import WIWError
-    api = WIW(deadline=monotonic() + 60)
+    api = WIW(deadline=monotonic() + 150, report_timeout=90)
     zone = ZoneInfo(settings().business_timezone)
     ids = {wid: uid for uid, wid in people}
     events = {('events', uid): [] for uid in ids.values()}
@@ -26,7 +27,7 @@ def _read(people, first, last):
         return monotonic(), ([], events)
     cursor = first
     while cursor <= last:
-        boundary = min(last + timedelta(days=1), cursor + timedelta(days=14))
+        boundary = min(last + timedelta(days=1), cursor + timedelta(days=REPORT_DAYS))
         result = api.call('GET', '/2/availabilityevents', params={
             'include_all': 'true', 'start': datetime.combine(cursor, time(), zone).isoformat(),
             'end': datetime.combine(boundary, time(), zone).isoformat()})
@@ -163,7 +164,7 @@ def refresh_reports(factory):
         due = [r for r in rows if not valid(r, roster[r.location], REFRESH_SECONDS)]
     # Group nearby dates across stands. Skip empty months between holidays.
     while due:
-        boundary = due[0].day + timedelta(days=14)
+        boundary = due[0].day + timedelta(days=REPORT_DAYS)
         batch = [r for r in due if r.day < boundary]
         due = due[len(batch):]
         people = [(p.id, p.wiw_user_id) for loc in {r.location for r in batch} for p in roster[loc]]
@@ -171,7 +172,7 @@ def refresh_reports(factory):
         try:
             _, (external, events) = _read(people, batch[0].day, batch[-1].day)
         except Exception as exc:
-            logging.warning("Blackout report failed for %s (%s)", batch[0].day, type(exc).__name__)
+            logging.warning("Blackout report failed for %s (%s)", batch[0].day, getattr(exc, "reason", type(exc).__name__))
             continue
         updates = []
         for row in batch:

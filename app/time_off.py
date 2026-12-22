@@ -286,7 +286,7 @@ def blackout_request_counts(db,blackouts):
 
 @router.get('/time-off/blackouts/counts')
 def blackout_people_counts(request:Request,location:str,db=Depends(get_db)):
-    from .blackout_snapshot import snapshot
+    from .blackout_snapshot import snapshot, REPORT_DAYS
     from fastapi.responses import JSONResponse
     user=actor_for(request,db,management=True)
     if location not in blackout_stands(db,user):
@@ -298,14 +298,19 @@ def blackout_people_counts(request:Request,location:str,db=Depends(get_db)):
     if all(v['verified'] for v in totals.values()):
         return totals
     missing=[row for row in rows if not totals[row.id]['verified']]
+    ready={key:value for key,value in totals.items() if value['verified']}
+    # Let the shared worker populate long ranges. Don't start a second
+    # year-long report for each manager opening a stand during warmup.
+    if (missing[-1].day-missing[0].day).days >= REPORT_DAYS:
+        return JSONResponse(ready,status_code=202)
     people=db.execute(select(User.id,User.wiw_user_id)
         .where(User.active.is_(True),User.location==location).order_by(User.id)).all()
     try:
         data=snapshot(location,tuple(map(tuple,people)),missing[0].day,missing[-1].day)
-        if data is None: return JSONResponse({},status_code=202)
+        if data is None: return JSONResponse(ready,status_code=202)
         external,events=data
         cache=dict(events)
-        counts={key:value for key,value in totals.items() if value['verified']}
+        counts=ready
         bookings=list(reservations(db,[p.id for p in people]))
         for row in missing:
             unavailable,approved=wiw_groups(people,None,row,external,cache)

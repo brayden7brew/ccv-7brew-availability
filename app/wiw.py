@@ -16,10 +16,11 @@ class WIWError(Exception):
         self.wiw_code = wiw_code
 
 class WIW:
-    def __init__(self, transport=None, *, deadline=None):
+    def __init__(self, transport=None, *, deadline=None, report_timeout=20):
         self.cfg = settings()
         self.transport = transport
         self.deadline = deadline
+        self.report_timeout = report_timeout
 
     def call(self, method, path, *, payload=None, params=None):
         try:
@@ -28,7 +29,9 @@ class WIW:
                 token = service_token()
             except Exception:
                 raise WIWError('The saved When I Work connection needs administrator attention.', reason='authentication') from None
-            remaining = 20 if self.deadline is None else min(20, self.deadline - monotonic())
+            timeout = (self.report_timeout if method == 'GET' and path == '/2/availabilityevents'
+                       and (params or {}).get('include_all') == 'true' else 20)
+            remaining = timeout if self.deadline is None else min(timeout, self.deadline - monotonic())
             if remaining <= 0:
                 raise WIWError('Checking blackout availability took too long. Your request has not been saved. Please try again shortly.', reason='timeout')
             with httpx.Client(base_url='https://api.wheniwork.com', timeout=remaining,

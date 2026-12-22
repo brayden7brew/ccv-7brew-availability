@@ -99,15 +99,13 @@ document.querySelectorAll('.blackout-stand[data-stand]').forEach(stand => {
       row.title = 'Checking capacity';
     });
     try {
+      const started = Date.now();
       while (stand.open) {
         const response = await fetch('/time-off/blackouts/counts?' + query, {cache: 'no-store'});
-        if (response.status === 202) {
-          await new Promise(resolve => setTimeout(resolve, 3000));
-          continue;
-        }
         if (!response.ok) throw new Error();
         const counts = await response.json();
         rows.forEach(row => {
+          if (response.status === 202 && !counts[row.dataset.usage]) return;
           const {used, maximum, unavailable, approved, both} = counts[row.dataset.usage];
           const remaining = maximum - used;
           const status = remaining > 0 ? remaining + ' remaining' :
@@ -116,7 +114,9 @@ document.querySelectorAll('.blackout-stand[data-stand]').forEach(stand => {
           row.title = status + ' · Unavailable all day: ' + unavailable +
             ' · Approved time off: ' + approved + (both ? ' · In both groups: ' + both : '');
         });
-        break;
+        if (response.status !== 202) break;
+        if (Date.now() - started > 600000) throw new Error();
+        await new Promise(resolve => setTimeout(resolve, 5000));
       }
     } catch {
       rows.forEach(row => {
