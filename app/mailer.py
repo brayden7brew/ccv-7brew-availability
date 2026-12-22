@@ -88,6 +88,8 @@ def main():
         start_thread()
         from .portal_health import start_thread as start_health_thread
         start_health_thread()
+        from .blackout_snapshot import start_thread as start_blackout_thread
+        start_blackout_thread()
     from .approval_worker import process_approval, expire_pending_availability
     from .weekly import local_today
     last_cleanup = None

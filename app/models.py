@@ -163,6 +163,7 @@ class TimeOffSettings(Base):
     everyone: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
 
 class Blackout(Base):
+    wiw_snapshot: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     __tablename__ = 'time_off_blackouts'
     __table_args__ = (UniqueConstraint('location','day','period'),)
     id: Mapped[int] = mapped_column(primary_key=True)

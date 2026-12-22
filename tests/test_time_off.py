@@ -704,3 +704,78 @@ def test_blackout_display_background_read(client,db,pilot,monkeypatch):
     db.commit()
     assert client.get(url).status_code==202
     display._jobs['North'][1].result(timeout=5)
+
+
+def test_shared_bulk_report_preloads_counts_and_blocks_immediately(client,db,pilot,monkeypatch):
+    from app import blackout_snapshot as display
+    monkeypatch.setattr(settings(),'wiw_mode','live')
+    row=blackout(db,1,'all_day')
+    south=Blackout(location='South',day=row.day,period='all_day',maximum=1,explanation='South only')
+    db.add(south);db.commit()
+    start=datetime.combine(row.day,time(5),ZoneInfo(settings().business_timezone))
+    calls=[]
+    class Bulk:
+        def __init__(self,**kwargs): pass
+        def call(self,method,path,params):
+            assert method=='GET'
+            calls.append(path)
+            if path=='/2/requests':
+                return {'requests':[], 'more':False}
+            assert params['include_all']=='true' and 'user_id' not in params
+            return {'availabilityevents':[dict(id=uid,user_id=uid,account_id=settings().wiw_account_id,
+                type=1,start_time=start.isoformat(),end_time=start.replace(hour=hour).isoformat())
+                for uid,hour in [(2,23),(3,12)]]}
+    monkeypatch.setattr(display,'WIW',Bulk)
+    factory=sessionmaker(db.bind,expire_on_commit=False)
+    display.refresh_reports(factory)
+    display.refresh_reports(factory)
+    db.expire_all()
+    assert calls==['/2/availabilityevents','/2/requests']
+    def forbidden(*args): raise AssertionError('Unexpected network lookup')
+    monkeypatch.setattr(display,'snapshot',forbidden)
+    sign_in(client,'manager@test.local')
+    html=client.get('/time-off').text
+    assert '>1</dd>' in html.split(f'data-usage="{row.id}"')[1].split('</div>')[0]
+    assert client.get('/time-off/blackouts/counts?location=North').json()[str(row.id)]['used']==1
+    csrf=sign_in(client)
+    html=client.get('/time-off').text
+    assert 'blackout limit has been reached' in html and 'Holiday staffing' in html
+    assert 'South only' not in html and 'data-usage=' not in html
+    for payload in (data(csrf), data(csrf,days=19,last=(row.day+timedelta(days=1)).isoformat())):
+        response=client.post('/time-off',data=payload)
+        assert response.status_code==409 and 'blackout limit has been reached' in response.text
+    assert db.scalar(select(Change.id)) is None
+    assert calls==['/2/availabilityevents','/2/requests']
+    row.maximum=2;db.commit()
+    assert client.post('/time-off',data=data(csrf),follow_redirects=False).status_code==303
+
+
+def test_local_approval_fills_cap_even_before_first_report(client,db,pilot):
+    row=blackout(db,1,'all_day')
+    start=datetime.combine(row.day,time(10),ZoneInfo(settings().business_timezone))
+    end=start+timedelta(hours=1)
+    change=Change(employee_id=2,location='North',wiw_user_id=2,action='time_off',status='queued',
+        proposed={'start':start.isoformat(),'end':end.isoformat(),'full_day':False},
+        before={},read_start=start.isoformat(),read_end=end.isoformat())
+    db.add(change);db.commit()
+    token=sign_in(client)
+    assert client.post('/time-off',data=data(token)).status_code==409
+    change.before={'wiw_decision':4};db.commit()
+    assert client.post('/time-off',data=data(token),follow_redirects=False).status_code==303
+
+
+def test_new_blackout_uses_latest_approved_availability_before_report(client,db,pilot):
+    from app.models import WeeklySchedule
+    row=blackout(db,1,'all_day')
+    def schedule(mode):
+        change=Change(employee_id=2,wiw_user_id=2,location='North',action='weekly',status='applied',
+            proposed={},before={},read_start='',read_end='')
+        db.add(change);db.flush()
+        db.add(WeeklySchedule(employee_id=2,change_id=change.id,effective_date=row.day,
+            days=[dict(mode=mode)]*7,dry_run=settings().dry_run))
+        db.commit()
+    schedule('none')
+    token=sign_in(client)
+    assert client.post('/time-off',data=data(token)).status_code==409
+    schedule('all_day')
+    assert client.post('/time-off',data=data(token),follow_redirects=False).status_code==303

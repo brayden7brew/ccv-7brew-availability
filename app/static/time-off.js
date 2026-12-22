@@ -27,6 +27,18 @@
   const multiple = form.elements.multiple_days;
   const from = form.elements.from;
   const to = form.elements.to;
+  const fullDates = JSON.parse(form.dataset.fullDates);
+  const warning = form.querySelector('[data-blackout-warning]');
+  const submit = form.querySelector('button');
+  function checkBlackout() {
+    const end = multiple.checked && last.value ? last.value : first.value;
+    const blocked = fullDates.find(item => first.value && first.value <= item.day && item.day <= end &&
+      (full.checked || (!from.value && !to.value) ||
+       ((from.value || '00:00') < item.end && (to.value || '24:00') > item.start)));
+    warning.hidden = !blocked;
+    warning.textContent = blocked ? blocked.message : '';
+    submit.disabled = Boolean(blocked);
+  }
   let dirty = false;
   document.addEventListener('input', () => { dirty = true; });
   document.addEventListener('change', () => { dirty = true; });
@@ -41,6 +53,7 @@
     form.querySelector('[data-partial-times]').hidden = full.checked;
     from.required = to.required = !full.checked;
     last.min = first.value || first.min;
+    checkBlackout();
     to.min = from.value;
     to.setCustomValidity(!full.checked && from.value && to.value && to.value <= from.value
       ? 'End time must be after start time.' : '');
@@ -48,14 +61,16 @@
   form.addEventListener('input', update);
   form.addEventListener('change', update);
   update();
-  form.addEventListener('submit', () => {
-    const button = form.querySelector('button[type="submit"], button:not([type])');
-    if (button) { button.disabled = true; button.textContent = 'Checking your request…'; }
+  form.addEventListener('submit', event => {
+    checkBlackout();
+    if (submit.disabled) {event.preventDefault(); return;}
+    submit.disabled = true;
+    submit.textContent = 'Checking your request…';
     form.setAttribute('aria-busy', 'true');
   });
   window.addEventListener('pageshow', () => {
-    const button = form.querySelector('button[type="submit"], button:not([type])');
-    if (button) { button.disabled = false; button.textContent = 'Submit request'; }
+    submit.textContent = 'Submit request';
+    checkBlackout();
     form.removeAttribute('aria-busy');
   });
   if (document.querySelector('[data-requests-processing]')) {
@@ -79,6 +94,7 @@ document.querySelectorAll('.blackout-stand[data-stand]').forEach(stand => {
     loading = true;
     retry.hidden = true;
     rows.forEach(row => {
+      if (row.textContent !== '—') return;
       row.textContent = '…';
       row.title = 'Checking capacity';
     });
@@ -104,6 +120,7 @@ document.querySelectorAll('.blackout-stand[data-stand]').forEach(stand => {
       }
     } catch {
       rows.forEach(row => {
+        if (row.textContent !== '…') return;
         row.textContent = '—';
         row.title = 'Couldn’t verify counts. Try again shortly.';
       });

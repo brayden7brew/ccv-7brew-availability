@@ -14,6 +14,7 @@ from .models import User, Scope, Change, Audit, Blackout, TimeOffSettings, Admin
 from .security import current_user, csrf
 from .config import settings
 from .weekly import local_today
+from .blackout_snapshot import local_counts
 from .workflow import audit
 from .wiw import WIW, WIWError
 from .time_off_wiw import read_requests, unpaid_type, verify
@@ -158,12 +159,11 @@ def blackout_interval(blackout):
     return a,a.replace(hour=finish)
 
 
-def absence_groups(db,api,blackout,external,cache):
+def wiw_groups(people,api,blackout,external,cache):
     """Count full-operating-day unavailability plus overlapping approved time off."""
     a,b=blackout_interval(blackout)
     opening=a.replace(hour=5);closing=a.replace(hour=closing_hour(blackout.day))
-    people=list(db.scalars(select(User).where(User.active.is_(True),User.location==blackout.location)))
-    ids={p.id for p in people};wid={p.wiw_user_id:p.id for p in people};unavailable=set()
+    wid={p.wiw_user_id:p.id for p in people};unavailable=set()
     from .availability_preview import preview
     for person in people:
         key=(person.id,blackout.day)
@@ -190,11 +190,24 @@ def absence_groups(db,api,blackout,external,cache):
             if lo.tzinfo is None or hi.tzinfo is None or hi<=lo: raise ValueError()
             if overlaps(a,b,lo,hi): approved.add(wid[item['user_id']])
         except (KeyError,ValueError,TypeError): raise WIWError('Could not verify existing time-off dates.') from None
-    for change in db.scalars(select(Change).where(Change.action=='time_off',Change.employee_id.in_(ids),
-                            Change.status.in_(RESERVED))):
+    return unavailable,approved
+
+
+def reservations(db,ids):
+    for change in db.execute(select(Change.employee_id,Change.proposed,Change.dry_run,
+            Change.before['wiw_decision'].as_integer().label('decision')).where(
+            Change.action=='time_off',Change.employee_id.in_(ids),Change.status.in_(RESERVED))):
+        if change.decision in (1,4): continue
         if change.dry_run is not None and change.dry_run!=settings().dry_run: continue
-        lo,hi=interval(change.proposed)
-        if overlaps(a,b,lo,hi): approved.add(change.employee_id)
+        yield change.employee_id,interval(change.proposed)
+
+
+def absence_groups(db,api,blackout,external,cache):
+    people=db.execute(select(User.id,User.wiw_user_id).where(
+        User.active.is_(True),User.location==blackout.location)).all()
+    unavailable,approved=wiw_groups(people,api,blackout,external,cache)
+    a,b=blackout_interval(blackout)
+    approved.update(uid for uid,period in reservations(db,[p.id for p in people]) if overlaps(a,b,*period))
     return unavailable,approved
 
 
@@ -281,16 +294,23 @@ def blackout_people_counts(request:Request,location:str,db=Depends(get_db)):
     rows=db.scalars(select(Blackout).where(Blackout.location==location,
         Blackout.day>=local_today()).order_by(Blackout.day)).all()
     if not rows: return {}
-    people=tuple((p.id,p.wiw_user_id) for p in db.execute(select(User.id,User.wiw_user_id)
-        .where(User.active.is_(True),User.location==location).order_by(User.id)))
+    totals=local_counts(db,rows)
+    if all(v['verified'] for v in totals.values()):
+        return totals
+    missing=[row for row in rows if not totals[row.id]['verified']]
+    people=db.execute(select(User.id,User.wiw_user_id)
+        .where(User.active.is_(True),User.location==location).order_by(User.id)).all()
     try:
-        data=snapshot(location,people,rows[0].day,rows[-1].day)
+        data=snapshot(location,tuple(map(tuple,people)),missing[0].day,missing[-1].day)
         if data is None: return JSONResponse({},status_code=202)
         external,events=data
         cache=dict(events)
-        counts={}
-        for row in rows:
-            unavailable,approved=absence_groups(db,None,row,external,cache)
+        counts={key:value for key,value in totals.items() if value['verified']}
+        bookings=list(reservations(db,[p.id for p in people]))
+        for row in missing:
+            unavailable,approved=wiw_groups(people,None,row,external,cache)
+            a,b=blackout_interval(row)
+            approved.update(uid for uid,period in bookings if overlaps(a,b,*period))
             counts[row.id]={'used':len(unavailable | approved),'maximum':row.maximum,
                             'unavailable':len(unavailable),'approved':len(approved),
                             'both':len(unavailable & approved)}
@@ -317,8 +337,18 @@ def index(request:Request,db=Depends(get_db)):
                        Blackout.day>=local_today()).order_by(Blackout.day,Blackout.location,Blackout.period)).all() if manage_locations else []
     blackout_counts=blackout_request_counts(db,blackouts)
     personal_access=enabled(db,user)
+    own=[] if not personal_access else db.scalars(select(Blackout).where(
+        Blackout.location==user.location,Blackout.day>=local_today()+timedelta(days=14)
+    ).order_by(Blackout.day)).all()
+    totals=local_counts(db,list({r.id:r for r in [*blackouts,*own]}.values()))
+    full_dates=[]
+    for row in own:
+        if totals[row.id]['used']>=row.maximum:
+            lo,hi=blackout_interval(row)
+            full_dates.append(dict(day=row.day.isoformat(),start=lo.strftime('%H:%M'),
+                end=hi.strftime('%H:%M'),message=full_message(row)))
     if not personal_access: rows=[]
-    return page(request,'time_off.html',user=user,rows=rows,names=names,blackouts=blackouts,
+    return page(request,'time_off.html',user=user,full_dates=full_dates,totals=totals,rows=rows,names=names,blackouts=blackouts,
         brenda_view=is_brenda(user),manager_rows=manager_rows,employee_rows=employee_rows,
         can_manage_all_blackouts=can_manage_all_blackouts(db,user),personal_access=personal_access,locations=locations,manage_locations=manage_locations,periods=PERIODS,blackout_label=blackout_label,blackout_counts=blackout_counts,earliest=local_today()+timedelta(days=14),
         processing=any(c.status in ('submission_check','queued','preparing','applying','withdrawal_queued') for c in rows))
@@ -328,6 +358,11 @@ def index(request:Request,db=Depends(get_db)):
 async def submit(request:Request,db=Depends(get_db)):
     form=await request.form(max_fields=12)
     return await run_in_threadpool(submit_checked,request,db,form)
+
+
+def full_message(row):
+    return (f"The blackout limit has been reached for {row.day.strftime('%b %d, %Y')}. "
+            f"You can't request time off during these hours. {row.explanation}")
 
 
 def submit_checked(request,db,form):
@@ -342,14 +377,15 @@ def submit_checked(request,db,form):
     for other in db.scalars(select(Change).where(Change.employee_id==user.id,Change.action=='time_off',
                             Change.status.in_(('pending','submission_check','withdrawal_queued')+RESERVED))):
         if overlaps(a,b,*interval(other.proposed)): raise HTTPException(409,'You already have a request covering these hours.')
-    # Submission must never wait for WIW. Zero-cap dates can be rejected locally;
-    # other blackout checks are durable work completed before manager review.
+    # Use the shared report plus current reservations. Missing data never
+    # blocks the HTTP request on WIW. The worker still checks before review.
     blackouts=list(db.scalars(select(Blackout).where(Blackout.location==user.location,
         Blackout.day>=a.date(),Blackout.day<=b.date())))
     blackouts=[row for row in blackouts if overlaps(a,b,*blackout_interval(row))]
+    totals=local_counts(db,blackouts)
     for row in blackouts:
-        if row.maximum<=0:
-            raise BlackoutFull(409,f"{row.day}: {blackout_label(row)} is full (0 allowed). {row.explanation}")
+        if totals[row.id]['used']>=row.maximum:
+            raise BlackoutFull(409,full_message(row))
     change=Change(employee_id=user.id,location=user.location,secondary_location=user.secondary_location,
         wiw_user_id=user.wiw_user_id,action='time_off',proposed=proposed,before={},
         status='submission_check' if blackouts else 'pending',
