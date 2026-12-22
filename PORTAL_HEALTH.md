@@ -48,3 +48,25 @@ it respects both the enable flag and persisted schedule.
 The monitor cannot report a total worker/database outage through that same worker
 or database. Keep Render service-failure notifications enabled for this case.
 This is a rule-based monitor, not a hosted autonomous Codex agent.
+
+## Reliability checks
+
+The same enable flag starts a separate five-minute scan (state row 2).
+It checks the portal, unfinished or failed requests, stalled worker jobs and
+aging blackout reports. Missing reports get a 15-minute grace period. Critical
+alerts are claimed before sending and suppressed while the same issue persists.
+The eight-hour scan (row 1) retains its own schedule and repair rules.
+
+The worker runs email, employee sync, submissions, approvals, cleanup and
+verification independently. Two time-off consumers share per-stand PostgreSQL
+transaction locks. Report reads run two ranges at a time and split temporary
+failures at most twice. Final approval still checks live capacity.
+
+Every five minutes in live write mode a separate job reads uncertain approvals.
+It can mark time off reconciled only with a known request ID and matching approval.
+Weekly changes require a completed operation journal, unchanged timeline, and
+matching event IDs and schedule. It never resends a WIW write. Ambiguous records
+remain for review. This job runs independently of the health email flag.
+
+Both services use checksPass for automatic deploys. Keep the Tests workflow
+enabled for pushes to main.

@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from .config import settings
 from .time_off_wiw import read_requests
-from .wiw import WIW
+from .wiw import WIW, WIWError
 
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="blackout-display")
 _lock = Lock()
@@ -151,6 +151,7 @@ def refresh_reports(factory):
     from .time_off import wiw_groups
     roster = defaultdict(list)
     with factory() as db:
+        parallel = db.get_bind().dialect.name == "postgresql"
         state = db.get(TimeOffSettings, 1)
         if not state or not state.enabled:
             return
@@ -163,17 +164,34 @@ def refresh_reports(factory):
             roster[p.location].append(p)
         due = [r for r in rows if not valid(r, roster[r.location], REFRESH_SECONDS)]
     # Group nearby dates across stands. Skip empty months between holidays.
+    batches = []
     while due:
         boundary = due[0].day + timedelta(days=REPORT_DAYS)
         batch = [r for r in due if r.day < boundary]
         due = due[len(batch):]
+        batches.append(batch)
+
+    def refresh(batch, depth=0):
         people = [(p.id, p.wiw_user_id) for loc in {r.location for r in batch} for p in roster[loc]]
         checked = timestamp()
         try:
             _, (external, events) = _read(people, batch[0].day, batch[-1].day)
         except Exception as exc:
+            transient = isinstance(exc, WIWError) and (
+                exc.reason in ('timeout', 'connection_error')
+                or exc.http_status in (408, 500, 502, 503, 504))
+            if transient and depth < 2:
+                from time import sleep
+                sleep(2 ** depth)
+                dates = sorted({r.day for r in batch})
+                if len(dates) > 1:
+                    middle = dates[len(dates) // 2]
+                    refresh([r for r in batch if r.day < middle], depth + 1)
+                    return refresh([r for r in batch if r.day >= middle], depth + 1)
+                if depth == 0:
+                    return refresh(batch, depth + 1)
             logging.warning("Blackout report failed for %s (%s)", batch[0].day, getattr(exc, "reason", type(exc).__name__))
-            continue
+            return
         updates = []
         for row in batch:
             group = roster[row.location]
@@ -189,6 +207,14 @@ def refresh_reports(factory):
                 db.execute(update(Blackout).where(Blackout.id == row.id, Blackout.day == row.day,
                     Blackout.location == row.location, Blackout.period == row.period).values(wiw_snapshot=value))
             db.commit()
+
+    # Separate DB sessions per batch. SQLite tests share one connection.
+    if parallel and len(batches) > 1:
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="wiw-report") as pool:
+            list(pool.map(refresh, batches))
+    else:
+        for batch in batches:
+            refresh(batch)
 
 
 def start_thread():

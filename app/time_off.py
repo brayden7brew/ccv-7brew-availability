@@ -427,10 +427,32 @@ async def decision(request:Request,change_id:int,db=Depends(get_db)):
     return await run_in_threadpool(decision_checked,request,change_id,db,form)
 
 
+def lock_stand(db, location, *, wait=True):
+    """Serialize capacity decisions for this stand until commit or rollback."""
+    from sqlalchemy import text
+    if db.get_bind().dialect.name != 'postgresql':
+        return True
+    function = 'pg_advisory_xact_lock' if wait else 'pg_try_advisory_xact_lock'
+    result = db.scalar(text(f'SELECT {function}(7712, hashtext(:location))'), {'location': location})
+    return wait or result
+
+
+def lock_request(db, change_id):
+    # Configuration edits still take an exclusive lock. Other stands can proceed.
+    db.scalar(select(TimeOffSettings).where(TimeOffSettings.id==1)
+              .with_for_update(read=True).execution_options(populate_existing=True))
+    location = db.scalar(select(Change.location).where(Change.id==change_id))
+    if location is None:
+        return None
+    lock_stand(db, location)
+    return db.scalar(select(Change).where(Change.id==change_id, Change.location==location)
+                     .with_for_update().execution_options(populate_existing=True))
+
+
 def decision_checked(request,change_id,db,form):
     user=actor_for(request,db);csrf(request,form.get('csrf'))
-    feature(db,True);db.refresh(user)
-    change=db.scalar(select(Change).where(Change.id==change_id).with_for_update())
+    change=lock_request(db,change_id)
+    db.refresh(user)
     if not enabled(db,user) or not change or change.action!='time_off' or not can_review(db,user,change):
         raise HTTPException(403,'You cannot decide this request.')
     override=form.get('decision')=='approve_override'
@@ -571,11 +593,19 @@ def access_checked(request,db,form):
 
 def process_time_off(factory=SessionLocal,api_factory=WIW):
     with factory() as db:
-        state=db.scalar(select(TimeOffSettings).where(TimeOffSettings.id==1).with_for_update(skip_locked=True))
+        state=db.scalar(select(TimeOffSettings).where(TimeOffSettings.id==1)
+                        .with_for_update(read=True,skip_locked=True))
         if not state or not state.enabled: return 0
-        change=db.scalar(select(Change).where(Change.action=='time_off',Change.status.in_(('queued','withdrawal_queued')))
-                         .order_by(Change.id).with_for_update(skip_locked=True).limit(1))
+        queued=select(Change).where(Change.action=='time_off',Change.status.in_(('queued','withdrawal_queued')))
+        change=None
+        candidates=db.execute(queued.with_only_columns(Change.id,Change.location).order_by(Change.id)).all()
+        for ident,location in candidates:
+            if not lock_stand(db,location,wait=False):
+                continue
+            change=db.scalar(queued.where(Change.id==ident,Change.location==location).with_for_update(skip_locked=True))
+            if change: break
         if not change: return 0
+        claimed_status=change.status
         actor=db.get(User,change.manager_id);person=db.get(User,change.employee_id)
         try:
             from .time_off_import import imported
@@ -616,8 +646,13 @@ def process_time_off(factory=SessionLocal,api_factory=WIW):
             change.event_id=record['id'];change.status='applied'
             audit(db,change,actor,'approved',{});audit(db,change,actor,'applied',{'id':record['id']});db.commit()
         except Exception as exc:
-            db.rollback();db.refresh(change)
-            uncertain=change.status=='applying'
+            # Another lane may claim a queued request immediately after rollback.
+            # Never overwrite that lane's durable write claim or completed result.
+            uncertain=db.is_active and change.status=='applying'
+            db.rollback()
+            db.refresh(change, with_for_update=True)
+            if change.status != ('applying' if uncertain else claimed_status):
+                return 1
             change.status='needs_reconciliation' if uncertain else 'approval_failed'
             message=str(exc.detail) if isinstance(exc,HTTPException) else str(exc) if isinstance(exc,WIWError) else 'Time off could not be verified. Administrator review is required.'
             audit(db,change,actor,'write_uncertain' if uncertain else 'approval_failed',{'message':message,**({'reason':'blackout_full'} if isinstance(exc,BlackoutFull) else {})})

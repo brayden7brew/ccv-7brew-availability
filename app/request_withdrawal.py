@@ -11,9 +11,10 @@ from .config import settings
 def withdraw(request,db,user,change_id,form,*,time_off=False):
     csrf(request,form.get('csrf'))
     if time_off:
-        from .time_off import feature
-        feature(db,True)  # Same lock order as time-off approvals and the worker.
-    change=db.scalar(select(Change).where(Change.id==change_id).with_for_update())
+        from .time_off import lock_request
+        change=lock_request(db,change_id)
+    else:
+        change=db.scalar(select(Change).where(Change.id==change_id).with_for_update())
     if not change or change.employee_id!=user.id or (change.action=='time_off')!=time_off:
         raise HTTPException(404,'Request not found.')
     destination='/time-off' if time_off else '/requests'

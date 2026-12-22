@@ -92,27 +92,48 @@ def main():
         start_blackout_thread()
     from .approval_worker import process_approval, expire_pending_availability
     from .weekly import local_today
+    from .webhooks import process_webhooks
+    from .time_off_submission import process_submission
+    from .time_off import process_time_off
+    from .auto_reconcile import reconcile_once
+    from .portal_health import heartbeat
+    from threading import Thread, Event
     last_cleanup = None
-    retry_after = 0
-    while True:
+
+    def cleanup():
+        nonlocal last_cleanup
         today = local_today()
-        if today != last_cleanup and time.monotonic() >= retry_after:
+        if today != last_cleanup:
+            expire_pending_availability(today)
+            last_cleanup = today
+
+    jobs = [
+        ('expiration', cleanup, 60), ('employees', process_webhooks, 5),
+        ('availability', process_approval, 5), ('submission', process_submission, 5),
+        ('time-off', process_time_off, 5), ('email', process_batch, 5),
+        ('reconciliation', reconcile_once, 300),
+    ]
+    if args.once:
+        for _, job, _ in jobs:
+            job()
+        return
+
+    stop = Event()
+
+    def run(name, job, delay):
+        heartbeat(name)
+        while not stop.is_set():
             try:
-                expire_pending_availability(today)
-                last_cleanup = today
+                job()
+                heartbeat(name)
             except Exception as exc:
-                # A cleanup failure must not interrupt approvals or email delivery.
-                print(f'Availability expiration failed: {type(exc).__name__}', flush=True)
-                retry_after = time.monotonic() + 300
-        from .webhooks import process_webhooks
-        process_webhooks()
-        process_approval()
-        from .time_off_submission import process_submission
-        process_submission()
-        from .time_off import process_time_off
-        process_time_off()
-        process_batch()
-        if args.once: break
-        time.sleep(5)
+                print(f'{name} failed: {type(exc).__name__}', flush=True)
+            stop.wait(delay)
+
+    jobs.append(('time-off-2', process_time_off, 5))
+    for job in jobs:
+        Thread(target=run, args=job, daemon=True, name=job[0]).start()
+    stop.wait()
+
 
 if __name__=='__main__': main()

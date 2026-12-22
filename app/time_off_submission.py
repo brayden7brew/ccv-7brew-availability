@@ -66,8 +66,9 @@ def process_submission(factory=SessionLocal,api_factory=WIW):
         error=exc
 
     with factory() as db:
-        feature(db,True)
-        change=db.scalar(select(Change).where(Change.id==change_id).with_for_update())
+        from .time_off import lock_request
+        change=lock_request(db,change_id)
+        if change is None: return 1
         if (change.status!='submission_check' or change.before.get('submission_claim')!=claim): return 1
         person=db.get(User,change.employee_id)
         if not enabled(db,person):

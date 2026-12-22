@@ -121,7 +121,7 @@ def dispatch_weekly(db, actor, change, operations, provider, start_index=0, veri
     db.commit()
     return change
 
-def reconcile_weekly(db, actor, change, outcome, note, provider):
+def reconcile_weekly(db, actor, change, outcome, note, provider, *, require_journal_ids=False):
     """Verify the complete final plan before unlocking a partially delivered week.
 
     This performs only reads. The operator restores/completes WIW manually first;
@@ -155,6 +155,23 @@ def reconcile_weekly(db, actor, change, outcome, note, provider):
         if Counter(map(fingerprint,actual)) != Counter(map(fingerprint,expected)):
             raise ValueError('WIW does not match the complete approved weekly plan. Leave this request unresolved until every planned event is verified.')
         retained_ids = {event['id'] for event in retained}
+        if require_journal_ids:
+            if not verified:
+                raise ValueError('Missing verified handover.')
+            successes = db.scalars(select(Audit).where(Audit.change_id == change.id,
+                Audit.event == 'operation_succeeded', Audit.id > approval.id,
+                Audit.id < verified.id).order_by(Audit.id)).all()
+            operations = approval.details['operations']
+            if [s.details['index'] for s in successes] != list(range(len(operations))):
+                raise ValueError('Incomplete operation journal.')
+            created = [s.details['response']['availabilityevent'] for s, op in zip(successes, operations)
+                       if op['action'] == 'create']
+            def keyed(events):
+                return Counter((e['id'], fingerprint(e)) for e in events)
+            if (len({e['id'] for e in actual}) != len(actual)
+                    or keyed(current['availabilityevents']) != keyed(actual)
+                    or keyed(actual) != keyed(retained + created)):
+                raise ValueError('Event identities could not be confirmed.')
         snapshots = [event for event in current['availabilityevents'] if event['id'] not in retained_ids]
         if not db.scalar(select(WeeklySchedule.id).where(WeeklySchedule.change_id==change.id)):
             db.add(WeeklySchedule(change_id=change.id, employee_id=change.employee_id,

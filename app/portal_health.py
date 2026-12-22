@@ -1,4 +1,4 @@
-"""Conservative eight-hour checks inside the existing Render worker.
+"""Critical and eight-hour checks inside the existing Render worker.
 
 Never writes to WIW, approves requests, or retries ambiguous operations.
 """
@@ -88,33 +88,94 @@ def collect(db, at, health_probe=probe):
     return sorted(issues, key=lambda x: x['key']), repairs
 
 
-def check_once(factory=SessionLocal, sender=None, at=None, health_probe=probe):
+_progress = {}
+_progress_lock = threading.Lock()
+_missing_since = {}
+
+
+def heartbeat(name):
+    with _progress_lock:
+        _progress[name] = time.monotonic()
+
+
+def collect_critical(db, at, health_probe):
+    from .models import Blackout, TimeOffSettings
+    from .weekly import local_today
+    from .blackout_snapshot import MAX_AGE
+    issues = []
+    error = health_probe()
+    if error:
+        issues.append(dict(key='portal-unreachable', text=error))
+    with _progress_lock:
+        for name, tick in _progress.items():
+            if time.monotonic() - tick > 900:
+                issues.append(dict(key='worker:'+name, text=f'The {name} worker has not completed a cycle in 15 minutes.'))
+    state = db.get(TimeOffSettings, 1)
+    missing = set()
+    stale = 0
+    if state and state.enabled:
+        for ident, snapshot in db.execute(select(Blackout.id, Blackout.wiw_snapshot)
+                                         .where(Blackout.day >= local_today())):
+            checked = (snapshot or {}).get('checked')
+            if not checked:
+                missing.add(ident)
+                checked = _missing_since.setdefault(ident, at.timestamp())
+            if at.timestamp() - checked >= MAX_AGE:
+                stale += 1
+    for ident in _missing_since.keys() - missing:
+        del _missing_since[ident]
+    if stale:
+        issues.append(dict(key='reports-overdue', text=f'{stale} blackout counts have gone at least 15 minutes without a successful refresh.'))
+    latest = select(func.max(Audit.created)).where(Audit.change_id == Change.id).scalar_subquery()
+    stuck = db.scalar(select(func.count(Change.id)).where(
+        Change.status.in_(['submission_check','queued','withdrawal_queued','preparing','applying']),
+        func.coalesce(latest, Change.created) < at - timedelta(minutes=15)))
+    if stuck:
+        issues.append(dict(key='queue-overdue', text=f'{stuck} requests have been waiting for processing for over 15 minutes. Check the worker before retrying.'))
+    for ident, action in db.execute(select(Change.id, Change.action).join(User, User.id == Change.employee_id)
+            .where(User.active.is_(True), Change.status.in_(['needs_reconciliation','approval_failed','submission_failed']),
+                   func.coalesce(latest, Change.created) < at - timedelta(minutes=5))):
+        path = 'time-off' if action == 'time_off' else 'requests'
+        issues.append(dict(key=f'review:{ident}', text=f'Request #{ident} needs review. Check its status before retrying. '
+                           + settings().public_base_url.rstrip('/') + f'/{path}/{ident}'))
+    return issues, []
+
+
+def check_once(factory=SessionLocal, sender=None, at=None, health_probe=probe, *, critical=False):
     cfg = settings()
     if not cfg.portal_health_enabled: return 'disabled'
+    state_id = 2 if critical else 1
     at = utc(at or now())
     if sender is None:
         from .mailer import send_email
         sender = send_email
     with factory() as db:
-        if not db.get(PortalHealthState, 1):
-            db.add(PortalHealthState(id=1, next_check=at, notified=[]))
+        if not db.get(PortalHealthState, state_id):
+            db.add(PortalHealthState(id=state_id, next_check=at, notified=[]))
             try: db.commit()
             except IntegrityError: db.rollback()
-        state = db.scalar(select(PortalHealthState).where(PortalHealthState.id == 1).with_for_update(skip_locked=True))
+        state = db.scalar(select(PortalHealthState).where(PortalHealthState.id == state_id).with_for_update(skip_locked=True))
         if state is None: return 'busy'
         if utc(state.next_check) > at: return 'not_due'
         # Any failed scan rolls back safe repairs, but is recorded and escalated.
         try:
             with db.begin_nested():
-                issues, repairs = collect(db, at, health_probe)
+                scan = collect_critical if critical else collect
+                issues, repairs = scan(db, at, health_probe)
         except Exception as exc:
             logger.warning('Portal health scan failed: %s', type(exc).__name__)
             issues, repairs = [{'key': 'scan-failed', 'text': 'The portal check could not complete. Review worker/database logs.'}], []
         keys = [i['key'] for i in issues]
         new_issues = [i for i in issues if i['key'] not in state.notified]
-        state.next_check = at + INTERVAL
+        state.next_check = at + (timedelta(minutes=5) if critical else INTERVAL)
         # Clear resolved signatures; repeat failures are suppressed only after send success.
         state.notified = [key for key in state.notified if key in keys]
+        if critical:
+            # Claim the alert before delivery. The full scan flags uncertain sends.
+            state.notified = keys
+            if not new_issues:
+                db.commit()
+                return 'checked'
         run = PortalHealthRun(created=at, issues=issues, repairs=repairs,
                               delivery='sending' if new_issues or repairs else 'not_needed', last_error='')
         db.add(run); db.flush()
@@ -141,9 +202,9 @@ def check_once(factory=SessionLocal, sender=None, at=None, health_probe=probe):
         return run.delivery
 
 
-def run_loop():
+def run_loop(critical=False):
     while True:
-        try: check_once()
+        try: check_once(critical=critical)
         except Exception:
             logger.exception('Portal health check unavailable; other worker tasks continue.')
         time.sleep(60)
@@ -152,6 +213,7 @@ def run_loop():
 def start_thread():
     if settings().portal_health_enabled:
         threading.Thread(target=run_loop, name='portal-health', daemon=True).start()
+        threading.Thread(target=run_loop, args=(True,), name='critical-health', daemon=True).start()
 
 
 if __name__ == '__main__':
