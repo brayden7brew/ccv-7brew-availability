@@ -19,6 +19,7 @@ from .notifications import valid_email, wants_notifications
 logger = logging.getLogger(__name__)
 RECIPIENT = 'brayden@rva7brew.com'
 INTERVAL = timedelta(hours=8)
+BLACKOUT_ALERT_AGE = timedelta(hours=1)
 
 
 def utc(value):
@@ -110,7 +111,6 @@ def heartbeat(name):
 def collect_critical(db, at, health_probe):
     from .models import Blackout, TimeOffSettings
     from .weekly import local_today
-    from .blackout_snapshot import MAX_AGE
     issues = []
     error = health_probe()
     if error:
@@ -129,12 +129,12 @@ def collect_critical(db, at, health_probe):
             if not checked:
                 missing.add(ident)
                 checked = _missing_since.setdefault(ident, at.timestamp())
-            if at.timestamp() - checked >= MAX_AGE:
+            if at.timestamp() - checked >= BLACKOUT_ALERT_AGE.total_seconds():
                 stale += 1
     for ident in _missing_since.keys() - missing:
         del _missing_since[ident]
     if stale:
-        issues.append(dict(key='reports-overdue', text=f'{stale} blackout counts have gone at least 15 minutes without a successful refresh.'))
+        issues.append(dict(key='reports-overdue', text=f'Blackout counts with no successful refresh in the past hour: {stale}.'))
     latest = select(func.max(Audit.created)).where(Audit.change_id == Change.id).scalar_subquery()
     stuck = db.scalar(select(func.count(Change.id)).where(
         Change.status.in_(['submission_check','queued','withdrawal_queued','preparing','applying']),

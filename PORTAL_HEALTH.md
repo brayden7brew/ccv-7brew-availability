@@ -55,7 +55,7 @@ This is a rule-based monitor, not a hosted autonomous Codex agent.
 
 The same enable flag starts a separate five-minute scan (state row 2).
 It checks the portal, unfinished or failed requests, stalled worker jobs and
-aging blackout reports. Missing reports get a 15-minute grace period. Critical
+aging blackout reports. Blackout alerts wait one hour after the last successful refresh or first observed missing report. The 15-minute freshness limit for displayed counts is unchanged. Critical
 alerts are claimed before sending and suppressed while the same issue persists.
 The eight-hour scan (row 1) retains its own schedule and repair rules.
 

@@ -109,3 +109,36 @@ def test_full_blackouts_silent_until_new_technical_failure(db, monkeypatch):
         assert health.check_once(factory, sent.append, AT+timedelta(hours=9),
                                  lambda: '', critical=critical) == 'sent'
         assert all(f'#{ident} ' in sent[-1].body or f'#{ident}:' in sent[-1].body for ident in ids)
+
+
+def test_blackout_email_waits_one_hour_and_resets_on_refresh(db, monkeypatch):
+    from app.models import Blackout, TimeOffSettings
+    from app.weekly import local_today
+    factory = setup(monkeypatch, db)
+    monkeypatch.setattr(health, '_missing_since', {})
+    db.add(TimeOffSettings(id=1, enabled=True, everyone=True))
+    rows = [Blackout(location=stand, day=local_today(), period='all_day', maximum=10,
+                     explanation='Holiday', wiw_snapshot=snapshot)
+            for stand, snapshot in [('North', {'checked': AT.timestamp()}), ('South', None)]]
+    db.add_all(rows)
+    db.commit()
+    sent = []
+
+    def check(minutes):
+        return health.check_once(factory, sent.append, AT+timedelta(minutes=minutes),
+                                 lambda: '', critical=True)
+
+    assert check(0) == 'checked'
+    assert check(15) == 'checked'
+    assert check(55) == 'checked'
+    assert not sent
+    assert check(60) == 'sent'
+    assert 'past hour: 2' in sent[0].body
+    assert check(65) == 'checked'
+    for row in rows:
+        row.wiw_snapshot = {'checked': (AT+timedelta(minutes=70)).timestamp()}
+    db.commit()
+    assert check(70) == 'checked'
+    assert check(125) == 'checked'
+    assert check(130) == 'sent'
+    assert len(sent) == 2
